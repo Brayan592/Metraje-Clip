@@ -1,0 +1,6 @@
+{
+  "name": "Metraje",
+  "description": "Analiza videos de hasta 50 minutos con IA para extraer clips listos para publicar y miniaturas de alta resolución.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

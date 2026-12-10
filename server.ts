@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import fs from 'fs';
 import fsp from 'fs/promises';
@@ -10,6 +11,7 @@ import { spawn } from 'child_process';
 import {
   GoogleGenAI,
   Type,
+  ThinkingLevel,
   MediaResolution,
   FileState,
   createPartFromUri,
@@ -18,6 +20,7 @@ import type {
   AnalyzeRequest,
   AnalyzedClip,
   AnalyzedThumbnail,
+  ClipFormat,
   VideoAnalysisResult,
   VideoChapter,
   VideoMetadata,
@@ -27,7 +30,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const WORKSPACE_ROOT = path.join(os.tmpdir(), 'metraje-studio');
 const MAX_DURATION_SECONDS = 3005; // 50 minutes + 5s rounding margin
 const MAX_FILE_SIZE_BYTES = 4.5 * 1024 * 1024 * 1024; // 4.5 GB
-const PROXY_SIZE_THRESHOLD_BYTES = 75 * 1024 * 1024; // 75 MB
+const PROXY_SIZE_THRESHOLD_BYTES = 350 * 1024 * 1024; // 350 MB direct upload threshold
 const CLEANUP_MAX_AGE_MS = 3 * 60 * 60 * 1000; // 3 hours
 
 fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
@@ -105,9 +108,11 @@ function runProcess(
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
+      if (stdout.length > 16_384) stdout = stdout.slice(-16_384);
     });
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
+      if (stderr.length > 16_384) stderr = stderr.slice(-16_384);
     });
 
     child.on('error', (err) => {
@@ -181,7 +186,10 @@ function formatTimecode(seconds: number): string {
 }
 
 function getSafeExtension(filename: string, mimeType: string): string {
-  const extFromName = path.extname(filename).toLowerCase().replace(/[^a-z0-9.]/g, '');
+  const extFromName = path
+    .extname(filename)
+    .toLowerCase()
+    .replace(/[^a-z0-9.]/g, '');
   if (extFromName && extFromName.length <= 6) {
     return extFromName;
   }
@@ -192,7 +200,313 @@ function getSafeExtension(filename: string, mimeType: string): string {
 }
 
 function sanitizeFilenameForHeader(name: string): string {
-  return name.replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, '_').slice(0, 60) || 'clip';
+  return (
+    name.replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, '_').slice(0, 60) || 'clip'
+  );
+}
+
+type AspectPreset = '16:9' | '9:16' | '1:1';
+
+function getAspectDimensions(aspect: AspectPreset): { width: number; height: number } {
+  if (aspect === '9:16') return { width: 1080, height: 1920 };
+  if (aspect === '1:1') return { width: 1080, height: 1080 };
+  return { width: 1280, height: 720 };
+}
+
+function getCollageDimensions(aspect: AspectPreset): { width: number; height: number } {
+  if (aspect === '9:16') return { width: 1080, height: 1920 };
+  if (aspect === '1:1') return { width: 1080, height: 1080 };
+  return { width: 1920, height: 1080 };
+}
+
+async function renderClipToFile(
+  sourcePath: string,
+  outputPath: string,
+  startSeconds: number,
+  endSeconds: number,
+  format: ClipFormat
+): Promise<number> {
+  const start = Math.max(0, Number(startSeconds) || 0);
+  const end = Math.max(start + 1, Number(endSeconds) || start + 5);
+  const duration = Math.min(end - start, 300);
+  const tmpPath = `${outputPath}.part.mp4`;
+
+  const args = [
+    '-y',
+    '-ss',
+    start.toFixed(2),
+    '-i',
+    sourcePath,
+    '-t',
+    duration.toFixed(2),
+    '-avoid_negative_ts',
+    'make_zero',
+  ];
+
+  if (format === 'vertical') {
+    args.push(
+      '-vf',
+      "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=1080:1920:flags=fast_bilinear"
+    );
+  } else {
+    args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+  }
+
+  // Bounded threads + zerolatency ultrafast preset + atomic rename prevents OOM and partial-read corruption
+  args.push(
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-tune',
+    'zerolatency',
+    '-crf',
+    '23',
+    '-pix_fmt',
+    'yuv420p',
+    '-threads',
+    '2',
+    '-max_muxing_queue_size',
+    '1024',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    '-movflags',
+    '+faststart',
+    tmpPath
+  );
+
+  try {
+    await runProcess('ffmpeg', args, 5 * 60 * 1000);
+    await fsp.rename(tmpPath, outputPath);
+    const stat = await fsp.stat(outputPath);
+    return stat.size;
+  } catch (err) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function renderImageToMp4(
+  imagePath: string,
+  outputMp4Path: string,
+  aspect: AspectPreset,
+  durationSeconds = 4
+): Promise<number> {
+  const { width, height } = getAspectDimensions(aspect);
+  const safeDuration = Math.min(Math.max(Number(durationSeconds) || 4, 2), 15);
+
+  await runProcess(
+    'ffmpeg',
+    [
+      '-y',
+      '-loop',
+      '1',
+      '-framerate',
+      '30',
+      '-i',
+      imagePath,
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-t',
+      String(safeDuration),
+      '-vf',
+      `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-tune',
+      'stillimage',
+      '-crf',
+      '19',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '96k',
+      '-shortest',
+      '-movflags',
+      '+faststart',
+      outputMp4Path,
+    ],
+    60_000
+  );
+
+  const stat = await fsp.stat(outputMp4Path);
+  return stat.size;
+}
+
+async function renderCollageImages(
+  framePaths: string[],
+  collageJpgPath: string,
+  collagePngPath: string,
+  aspect: AspectPreset
+): Promise<{ jpgBytes: number; pngBytes: number }> {
+  const count = framePaths.length;
+  const { width: W, height: H } = getCollageDimensions(aspect);
+
+  let cols = 2;
+  let rows = 1;
+  if (aspect === '9:16') {
+    if (count <= 2) {
+      cols = 1;
+      rows = 2;
+    } else if (count === 3) {
+      cols = 1;
+      rows = 3;
+    } else if (count === 4) {
+      cols = 2;
+      rows = 2;
+    } else if (count <= 6) {
+      cols = 2;
+      rows = 3;
+    } else if (count <= 8) {
+      cols = 2;
+      rows = 4;
+    } else {
+      cols = 3;
+      rows = 4;
+    }
+  } else {
+    if (count <= 2) {
+      cols = 2;
+      rows = 1;
+    } else if (count <= 4) {
+      cols = 2;
+      rows = 2;
+    } else if (count <= 6) {
+      cols = 3;
+      rows = 2;
+    } else if (count <= 9) {
+      cols = 3;
+      rows = 3;
+    } else {
+      cols = 4;
+      rows = 3;
+    }
+  }
+
+  const gap = 12;
+  const outerPad = 24;
+  const availW = W - outerPad * 2 - (cols - 1) * gap;
+  const availH = H - outerPad * 2 - (rows - 1) * gap;
+  const cellW = Math.max(64, Math.floor(availW / cols / 2) * 2);
+  const cellH = Math.max(64, Math.floor(availH / rows / 2) * 2);
+
+  const gridH = rows * cellH + (rows - 1) * gap;
+  const gridStartY = Math.floor((H - gridH) / 2 / 2) * 2;
+
+  const filterSteps: string[] = [
+    `color=c=#090B0F:s=${W}x${H}:d=1[bg0]`,
+  ];
+
+  for (let i = 0; i < count; i++) {
+    filterSteps.push(
+      `[${i}:v]scale=${cellW}:${cellH}:force_original_aspect_ratio=increase,crop=${cellW}:${cellH},setsar=1[v${i}]`
+    );
+  }
+
+  let prevLabel = 'bg0';
+  for (let i = 0; i < count; i++) {
+    const row = Math.floor(i / cols);
+    const col = i % cols;
+    const itemsInRow = row === rows - 1 ? count - row * cols : cols;
+    const rowW = itemsInRow * cellW + (itemsInRow - 1) * gap;
+    const rowStartX = Math.floor((W - rowW) / 2 / 2) * 2;
+    const x = rowStartX + col * (cellW + gap);
+    const y = gridStartY + row * (cellH + gap);
+    const nextLabel = i === count - 1 ? 'outcollage' : `bg${i + 1}`;
+    filterSteps.push(`[${prevLabel}][v${i}]overlay=${x}:${y}[${nextLabel}]`);
+    prevLabel = nextLabel;
+  }
+
+  const inputArgs = framePaths.flatMap((p) => ['-i', p]);
+
+  await runProcess(
+    'ffmpeg',
+    [
+      '-y',
+      ...inputArgs,
+      '-filter_complex',
+      filterSteps.join(';'),
+      '-map',
+      '[outcollage]',
+      '-frames:v',
+      '1',
+      collagePngPath,
+    ],
+    60_000
+  );
+
+  await runProcess(
+    'ffmpeg',
+    ['-y', '-i', collagePngPath, '-q:v', '2', collageJpgPath],
+    30_000
+  );
+
+  const [jpgStat, pngStat] = await Promise.all([
+    fsp.stat(collageJpgPath),
+    fsp.stat(collagePngPath),
+  ]);
+
+  return { jpgBytes: jpgStat.size, pngBytes: pngStat.size };
+}
+
+async function extractFrameToFile(
+  sourcePath: string,
+  framePath: string,
+  timestampSeconds: number,
+  width = 1280
+): Promise<void> {
+  try {
+    await fsp.access(framePath);
+  } catch {
+    await runProcess(
+      'ffmpeg',
+      [
+        '-y',
+        '-ss',
+        Math.max(0, timestampSeconds).toFixed(2),
+        '-i',
+        sourcePath,
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale='min(${width},iw)':-2`,
+        '-q:v',
+        '2',
+        framePath,
+      ],
+      20_000
+    );
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(concurrency, items.length) },
+    async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        await worker(items[idx], idx);
+      }
+    }
+  );
+  await Promise.all(workers);
 }
 
 async function cleanupOldWorkspaces(): Promise<void> {
@@ -215,12 +529,70 @@ async function cleanupOldWorkspaces(): Promise<void> {
 cleanupOldWorkspaces();
 setInterval(cleanupOldWorkspaces, 30 * 60 * 1000);
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getErrorRawText(err: unknown): string {
+  if (err instanceof Error) return err.message || String(err);
+  if (typeof err === 'string') return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+function isTransientApiError(err: unknown): boolean {
+  const msg = getErrorRawText(err).toUpperCase();
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN;
+  return (
+    status === 503 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('HIGH DEMAND') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('429') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('FETCH FAILED')
+  );
+}
+
+function formatFriendlyAnalysisError(err: unknown): string {
+  const raw = getErrorRawText(err);
+  const upper = raw.toUpperCase();
+  if (
+    upper.includes('503') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND')
+  ) {
+    return 'El motor de análisis tiene alta demanda temporalmente (error 503). Tu video sigue guardado en el servidor: espera unos segundos y pulsa "Reintentar" sin volver a subirlo.';
+  }
+  if (upper.includes('429') || upper.includes('RESOURCE_EXHAUSTED')) {
+    return 'Se alcanzó temporalmente el límite de solicitudes del motor de análisis (429). Espera un momento y pulsa "Reintentar".';
+  }
+  if (upper.includes('API_KEY_INVALID') || upper.includes('PERMISSION_DENIED')) {
+    return 'La clave del motor de análisis no es válida o no tiene permisos. Revisa la configuración en Settings > Secrets.';
+  }
+  return raw || 'Error inesperado al analizar el video.';
+}
+
 async function runVideoAnalysisPipeline(
   videoId: string,
   options: AnalyzeRequest
 ): Promise<void> {
   const dir = getVideoDir(videoId);
   const proxyPath = path.join(dir, 'analysis_proxy.mp4');
+  const clipsDir = path.join(dir, 'clips');
+  const framesDir = path.join(dir, 'frames');
   let geminiFileName: string | null = null;
   let ai: GoogleGenAI | null = null;
 
@@ -247,6 +619,9 @@ async function runVideoAnalysisPipeline(
       throw new Error('No se encontró el archivo de video en el servidor.');
     }
 
+    await fsp.mkdir(clipsDir, { recursive: true });
+    await fsp.mkdir(framesDir, { recursive: true });
+
     const stat = await fsp.stat(sourcePath);
     let uploadPath = sourcePath;
     let uploadMimeType = meta.mimeType || 'video/mp4';
@@ -256,39 +631,66 @@ async function runVideoAnalysisPipeline(
       !['video/mp4', 'video/webm', 'video/quicktime'].includes(uploadMimeType);
 
     if (needsProxy) {
-      await updateStage(
-        'preparing',
-        'Optimizando copia ligera para analizar audio e imagen completos...'
-      );
-      const targetFps = meta.durationSeconds > 1500 ? '1' : '2';
-      await runProcess(
-        'ffmpeg',
-        [
-          '-y',
-          '-i',
-          sourcePath,
+      const existingProxy = fs.existsSync(proxyPath)
+        ? await fsp.stat(proxyPath).catch(() => null)
+        : null;
+      if (existingProxy && existingProxy.size > 0) {
+        await updateStage(
+          'preparing',
+          'Reutilizando copia rápida del video para reintentar el análisis...'
+        );
+      } else {
+        await updateStage(
+          'preparing',
+          'Optimizando copia ultrarrápida para analizar audio e imagen completos...'
+        );
+        const targetFps = meta.durationSeconds > 1200 ? '0.5' : '1';
+        const commonProxyOutputArgs = [
           '-vf',
-          `scale='min(854,iw)':-2,fps=${targetFps}`,
+          `scale='min(480,iw)':-2,fps=${targetFps}`,
           '-c:v',
           'libx264',
           '-preset',
-          'veryfast',
+          'ultrafast',
+          '-tune',
+          'zerolatency',
           '-crf',
-          '31',
+          '35',
+          '-threads',
+          '0',
           '-c:a',
           'aac',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
           '-b:a',
-          '64k',
+          '32k',
           '-movflags',
           '+faststart',
           proxyPath,
-        ],
-        20 * 60 * 1000
-      );
+        ];
+        try {
+          await runProcess(
+            'ffmpeg',
+            ['-y', '-skip_frame:v', 'nokey', '-i', sourcePath, ...commonProxyOutputArgs],
+            15 * 60 * 1000
+          );
+        } catch {
+          await runProcess(
+            'ffmpeg',
+            ['-y', '-i', sourcePath, ...commonProxyOutputArgs],
+            20 * 60 * 1000
+          );
+        }
+      }
       uploadPath = proxyPath;
       uploadMimeType = 'video/mp4';
     } else {
-      await updateStage('preparing', 'Preparando archivo de video para análisis...');
+      await updateStage(
+        'preparing',
+        'Preparando archivo de video para análisis...'
+      );
     }
 
     await updateStage(
@@ -296,15 +698,30 @@ async function runVideoAnalysisPipeline(
       'Transfiriendo video al motor de análisis multimodal...'
     );
 
-    const uploadedFile = await ai.files.upload({
-      file: uploadPath,
-      config: {
-        mimeType: uploadMimeType,
-        displayName: meta.filename,
-      },
-    });
+    let uploadedFile: Awaited<ReturnType<typeof ai.files.upload>> | null = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        uploadedFile = await ai.files.upload({
+          file: uploadPath,
+          config: {
+            mimeType: uploadMimeType,
+            displayName: meta.filename,
+          },
+        });
+        break;
+      } catch (uploadErr) {
+        if (!isTransientApiError(uploadErr) || attempt === 3) {
+          throw uploadErr;
+        }
+        await updateStage(
+          'uploading_gemini',
+          `Servidor ocupado al transferir el video, reintentando (${attempt}/3)...`
+        );
+        await sleep(2500 * attempt);
+      }
+    }
 
-    if (!uploadedFile.name) {
+    if (!uploadedFile?.name) {
       throw new Error('No se pudo registrar el archivo de video para análisis.');
     }
     geminiFileName = uploadedFile.name;
@@ -321,8 +738,13 @@ async function runVideoAnalysisPipeline(
       if (Date.now() - pollStart > maxPollMs) {
         throw new Error('El procesamiento del video tardó demasiado tiempo.');
       }
-      await new Promise((r) => setTimeout(r, 3000));
-      fileStatus = await ai.files.get({ name: geminiFileName });
+      await sleep(800);
+      try {
+        fileStatus = await ai.files.get({ name: geminiFileName });
+      } catch (pollErr) {
+        if (!isTransientApiError(pollErr)) throw pollErr;
+        await sleep(1500);
+      }
     }
 
     if (fileStatus.state === FileState.FAILED || !fileStatus.uri) {
@@ -331,69 +753,67 @@ async function runVideoAnalysisPipeline(
       );
     }
 
-    await updateStage(
-      'analyzing',
-      'Detectando los mejores clips, ganchos y momentos para miniaturas...'
-    );
-
     const totalSec = Math.max(1, Math.round(meta.durationSeconds));
     const totalFormatted = formatTimecode(totalSec);
     const wantsClips = options.mode === 'both' || options.mode === 'clips';
     const wantsThumbs =
       options.mode === 'both' || options.mode === 'thumbnails';
-    const clipCount = wantsClips ? Math.min(Math.max(options.clipCount || 6, 2), 14) : 0;
+    const clipCount = wantsClips
+      ? Math.min(Math.max(options.clipCount || 6, 2), 14)
+      : 0;
     const thumbCount = wantsThumbs
       ? Math.min(Math.max(options.thumbnailCount || 6, 2), 12)
       : 0;
 
+    await updateStage(
+      'analyzing',
+      wantsClips
+        ? 'Detectando los mejores momentos y capítulos para tus clips...'
+        : 'Detectando los instantes clave para tus miniaturas...'
+    );
+
     const focusInstruction = options.focusPrompt?.trim()
-      ? `Enfoque especial solicitado por el creador: "${options.focusPrompt.trim()}". Prioriza este criterio al elegir clips y miniaturas.`
+      ? `Enfoque especial: "${options.focusPrompt.trim()}".`
       : 'Prioriza momentos con ganchos fuertes, ideas claras, emociones genuinas, humor, datos sorprendentes o cambios visuales atractivos.';
 
     const formatInstruction =
       options.clipFormat === 'vertical'
-        ? 'Los clips se exportarán en formato vertical (9:16 para Reels/Shorts/TikTok), así que prioriza momentos donde el sujeto o acción principal funcione bien centrado.'
-        : 'Los clips se exportarán en su formato original (16:9 / horizontal).';
+        ? 'Formato objetivo vertical (9:16 Reels/Shorts/TikTok); prioriza escenas con sujeto centrado.'
+        : 'Formato objetivo horizontal (16:9).';
 
-    const promptText = `Eres un director editorial y editor de video experto. Analiza el video completo (duración total: ${totalSec} segundos, es decir ${totalFormatted}) de principio a fin.
+    const promptText = wantsClips
+      ? `Eres un director editorial experto. Analiza el video completo (duración total: ${totalSec}s = ${totalFormatted}).
 ${focusInstruction}
 ${formatInstruction}
 
-Reglas estrictas:
-1. Todos los tiempos (startSeconds, endSeconds, timestampSeconds) deben ser números en segundos dentro del rango [0, ${totalSec}].
-2. Distribuye los hallazgos a lo largo de TODO el video (inicio, desarrollo y cierre), no solo en los primeros minutos.
-3. Cada clip debe tener una duración útil entre 15 y 75 segundos (o proporcional si el video dura menos de 60 segundos), con inicio y fin limpios sin cortar frases a la mitad.
-4. Devuelve exactamente ${clipCount} clips (si es > 0) y exactamente ${thumbCount} miniaturas (si es > 0), además de un resumen breve, temas principales y capítulos cronológicos.
-5. Todo el texto debe estar en español natural y claro. Los títulos de miniatura (titleHook) deben ser cortos y potentes (2 a 5 palabras máximo).`;
+Reglas:
+1. Todos los tiempos (startSeconds, endSeconds) deben estar dentro de [0, ${totalSec}].
+2. Distribuye los hallazgos a lo largo de TODO el video (inicio, desarrollo y cierre).
+3. Cada clip debe durar entre 15 y 70 segundos (o proporcional si el video dura menos) sin cortar frases a la mitad.
+4. Devuelve ${clipCount} clips con título, gancho inicial, descripción breve y motivo de selección.
+5. Todo en español natural.`
+      : `Eres un director editorial experto. Analiza el video completo (duración total: ${totalSec}s = ${totalFormatted}).
+${focusInstruction}
+${formatInstruction}
+
+Reglas:
+1. Devuelve ${thumbCount} instantes visuales más representativos o expresivos (moments) distribuidos en TODO el video dentro de [0, ${totalSec}], con una etiqueta breve en español.
+2. Incluye también un resumen breve, temas clave y capítulos del video.
+3. Todo en español natural.`;
 
     const mediaResolution =
       totalSec > 900
         ? MediaResolution.MEDIA_RESOLUTION_LOW
         : MediaResolution.MEDIA_RESOLUTION_MEDIUM;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: [
-        createPartFromUri(
-          fileStatus.uri,
-          fileStatus.mimeType || uploadMimeType
-        ),
-        promptText,
-      ],
-      config: {
-        mediaResolution,
-        responseMimeType: 'application/json',
-        responseSchema: {
+    const analysisSchema = wantsClips
+      ? {
           type: Type.OBJECT,
           properties: {
-            summary: {
-              type: Type.STRING,
-              description: 'Resumen general del video en 2 o 3 oraciones en español.',
-            },
+            summary: { type: Type.STRING },
             topics: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
-              description: 'Lista de 3 a 6 temas clave tratados en el video.',
             },
             chapters: {
               type: Type.ARRAY,
@@ -432,41 +852,118 @@ Reglas estrictas:
                 ],
               },
             },
-            thumbnails: {
+          },
+          required: ['summary', 'topics', 'chapters', 'clips'],
+        }
+      : {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            topics: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            chapters: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  startSeconds: { type: Type.NUMBER },
+                  endSeconds: { type: Type.NUMBER },
+                  summary: { type: Type.STRING },
+                },
+                required: ['title', 'startSeconds', 'endSeconds', 'summary'],
+              },
+            },
+            moments: {
               type: Type.ARRAY,
               items: {
                 type: Type.OBJECT,
                 properties: {
                   timestampSeconds: { type: Type.NUMBER },
-                  titleHook: { type: Type.STRING },
-                  visualDescription: { type: Type.STRING },
-                  whyItWorks: { type: Type.STRING },
-                  suggestedAccentColor: { type: Type.STRING },
+                  label: { type: Type.STRING },
                 },
-                required: [
-                  'timestampSeconds',
-                  'titleHook',
-                  'visualDescription',
-                  'whyItWorks',
-                  'suggestedAccentColor',
-                ],
+                required: ['timestampSeconds', 'label'],
               },
             },
           },
-          required: ['summary', 'topics', 'chapters', 'clips', 'thumbnails'],
-        },
+          required: ['summary', 'topics', 'chapters', 'moments'],
+        };
+
+    const contents = [
+      createPartFromUri(fileStatus.uri, fileStatus.mimeType || uploadMimeType),
+      promptText,
+    ];
+
+    const attempts: Array<{ model: string; waitMs: number; label: string }> = [
+      { model: 'gemini-4-hydrogen', waitMs: 0, label: '' },
+      {
+        model: 'gemini-4-hydrogen',
+        waitMs: 1500,
+        label: 'El motor tiene alta demanda; reintentando rápido (1/3)...',
       },
-    });
+      {
+        model: 'gemini-3.5-flash-lite',
+        waitMs: 1500,
+        label: 'Cambiando a motor ultrarrápido para completar el análisis (2/3)...',
+      },
+      {
+        model: 'gemini-3.5-flash-lite',
+        waitMs: 2500,
+        label: 'Reintentando en motor alternativo (3/3)...',
+      },
+    ];
+
+    let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null =
+      null;
+    let lastGenErr: unknown = null;
+
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
+      if (attempt.waitMs > 0) {
+        await updateStage('analyzing', attempt.label);
+        await sleep(attempt.waitMs);
+      }
+      try {
+        response = await ai.models.generateContent({
+          model: attempt.model,
+          contents,
+          config: {
+            ...(attempt.model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            mediaResolution,
+            responseMimeType: 'application/json',
+            responseSchema: analysisSchema,
+          },
+        });
+        break;
+      } catch (genErr) {
+        lastGenErr = genErr;
+        if (!isTransientApiError(genErr) || i === attempts.length - 1) {
+          throw genErr;
+        }
+      }
+    }
+
+    if (!response) {
+      throw lastGenErr || new Error('No se recibió respuesta del análisis.');
+    }
 
     const rawText = (response.text ?? '{}').trim();
-    const parsed = JSON.parse(rawText) as Partial<VideoAnalysisResult>;
+    const parsed = JSON.parse(rawText) as Partial<VideoAnalysisResult> & {
+      moments?: Array<{ timestampSeconds: number; label: string }>;
+    };
 
     const clamp = (n: number, min: number, max: number) =>
       Math.min(Math.max(Number.isFinite(n) ? n : min, min), max);
 
     const normalizedChapters: VideoChapter[] = (parsed.chapters || [])
       .map((ch) => {
-        const start = Math.round(clamp(ch.startSeconds, 0, Math.max(0, totalSec - 1)));
+        const start = Math.round(
+          clamp(ch.startSeconds, 0, Math.max(0, totalSec - 1))
+        );
         const end = Math.round(clamp(ch.endSeconds, start + 1, totalSec));
         return {
           title: ch.title || 'Capítulo',
@@ -479,7 +976,9 @@ Reglas estrictas:
 
     const normalizedClips: AnalyzedClip[] = wantsClips
       ? (parsed.clips || []).map((c, idx) => {
-          const start = Math.round(clamp(c.startSeconds, 0, Math.max(0, totalSec - 2)));
+          const start = Math.round(
+            clamp(c.startSeconds, 0, Math.max(0, totalSec - 2))
+          );
           const minEnd = Math.min(totalSec, start + 3);
           const end = Math.round(clamp(c.endSeconds, minEnd, totalSec));
           return {
@@ -491,24 +990,39 @@ Reglas estrictas:
             reason: c.reason || '',
             hookLine: c.hookLine || '',
             suggestedCaption: c.suggestedCaption || '',
+            ready: false,
+            renderedFormat: options.clipFormat || 'original',
           };
         })
       : [];
 
     const normalizedThumbnails: AnalyzedThumbnail[] = wantsThumbs
-      ? (parsed.thumbnails || []).map((t, idx) => ({
-          id: `thumb-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
-          timestampSeconds: Number(clamp(t.timestampSeconds, 0, Math.max(0, totalSec - 0.5)).toFixed(1)),
-          titleHook: t.titleHook || 'Momento clave',
-          visualDescription: t.visualDescription || '',
-          whyItWorks: t.whyItWorks || '',
-          suggestedAccentColor: /^#[0-9a-fA-F]{6}$/.test(t.suggestedAccentColor || '')
-            ? t.suggestedAccentColor
-            : '#3B82F6',
-        }))
+      ? !wantsClips && Array.isArray(parsed.moments) && parsed.moments.length > 0
+        ? parsed.moments.slice(0, thumbCount).map((m, idx) => ({
+            id: `frame-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+            timestampSeconds: Number(
+              clamp(m.timestampSeconds, 0, Math.max(0, totalSec - 0.5)).toFixed(1)
+            ),
+            label: m.label || `Captura ${idx + 1}`,
+          }))
+        : Array.from({ length: thumbCount }, (_, idx) => {
+            const clipMatch = normalizedClips[idx];
+            const ts = clipMatch
+              ? Math.min(
+                  Math.max(0, totalSec - 0.5),
+                  clipMatch.startSeconds +
+                    Math.min(4, (clipMatch.endSeconds - clipMatch.startSeconds) * 0.35)
+                )
+              : (totalSec * (idx + 1)) / (thumbCount + 1);
+            return {
+              id: `frame-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+              timestampSeconds: Number(ts.toFixed(1)),
+              label: clipMatch ? clipMatch.title : `Fotograma ${idx + 1}`,
+            };
+          })
       : [];
 
-    const finalAnalysis: VideoAnalysisResult = {
+    const analysisResult: VideoAnalysisResult = {
       summary: parsed.summary || 'Análisis completado.',
       topics: (parsed.topics || []).slice(0, 8),
       chapters: normalizedChapters,
@@ -516,20 +1030,116 @@ Reglas estrictas:
       thumbnails: normalizedThumbnails,
     };
 
-    await updateStage('completed', 'Análisis listo.', {
-      analysis: finalAnalysis,
+    // Queue all thumbnail & clip preview frames in parallel alongside clip rendering
+    const frameTasks: Array<Promise<void>> = [];
+    for (const thumb of normalizedThumbnails) {
+      const frameCache = path.join(
+        framesDir,
+        `${thumb.timestampSeconds.toFixed(1)}_1280.jpg`
+      );
+      frameTasks.push(
+        extractFrameToFile(
+          sourcePath,
+          frameCache,
+          thumb.timestampSeconds,
+          1280
+        ).catch(() => {})
+      );
+    }
+    for (const clip of normalizedClips) {
+      const clipPreviewTime = Math.min(
+        totalSec,
+        clip.startSeconds + Math.min(2, (clip.endSeconds - clip.startSeconds) / 2)
+      );
+      frameTasks.push(
+        extractFrameToFile(
+          sourcePath,
+          path.join(framesDir, `${clipPreviewTime.toFixed(1)}_480.jpg`),
+          clipPreviewTime,
+          480
+        ).catch(() => {})
+      );
+    }
+
+    if (normalizedClips.length === 0) {
+      await Promise.all(frameTasks);
+      await updateStage('completed', 'Miniaturas listas para descargar en MP4.', {
+        analysis: analysisResult,
+        renderedClipsCount: 0,
+        totalClipsToRender: 0,
+        error: undefined,
+      });
+      await fsp.rm(proxyPath, { force: true }).catch(() => {});
+      return;
+    }
+
+    // Publish results immediately to UI while rendering MP4 clips and frames simultaneously
+    await updateStage(
+      'rendering_clips',
+      `Generando clips MP4 en paralelo (0 de ${normalizedClips.length})...`,
+      {
+        analysis: analysisResult,
+        renderedClipsCount: 0,
+        totalClipsToRender: normalizedClips.length,
+      }
+    );
+
+    let completedCount = 0;
+    const format = options.clipFormat || 'original';
+    // Single 2-thread FFmpeg worker maximizes CPU utilization on 2 vCPUs while halving peak RAM
+    const workerCount = 1;
+
+    await Promise.all([
+      Promise.all(frameTasks),
+      runWithConcurrency(normalizedClips, workerCount, async (clip, idx) => {
+        const clipPath = path.join(clipsDir, `${clip.id}_${format}.mp4`);
+        const fileSize = await renderClipToFile(
+          sourcePath,
+          clipPath,
+          clip.startSeconds,
+          clip.endSeconds,
+          format
+        );
+
+        normalizedClips[idx] = {
+          ...clip,
+          ready: true,
+          fileSizeBytes: fileSize,
+          renderedFormat: format,
+        };
+        completedCount++;
+
+        await updateStage(
+          'rendering_clips',
+          `Generando clips MP4 en paralelo (${completedCount} de ${normalizedClips.length})...`,
+          {
+            analysis: {
+              ...analysisResult,
+              clips: [...normalizedClips],
+            },
+            renderedClipsCount: completedCount,
+            totalClipsToRender: normalizedClips.length,
+          }
+        );
+      }),
+    ]);
+
+    await updateStage('completed', 'Todo listo para descargar en MP4.', {
+      analysis: {
+        ...analysisResult,
+        clips: [...normalizedClips],
+      },
+      renderedClipsCount: normalizedClips.length,
+      totalClipsToRender: normalizedClips.length,
       error: undefined,
     });
+    await fsp.rm(proxyPath, { force: true }).catch(() => {});
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : 'Error inesperado al analizar el video.';
-    await updateStage('error', 'No se pudo completar el análisis.', {
+    const message = formatFriendlyAnalysisError(err);
+    await updateStage('error', 'No se pudo completar el procesamiento.', {
       error: message,
     });
   } finally {
-    await fsp.rm(proxyPath, { force: true }).catch(() => {});
     if (ai && geminiFileName) {
       await ai.files.delete({ name: geminiFileName }).catch(() => {});
     }
@@ -538,9 +1148,10 @@ Reglas estrictas:
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '2mb' }));
 
-  // 1. Initialize chunked video upload
+  // 1. Initialize chunked video upload (pre-allocates sparse file for parallel random-offset writes)
   app.post('/api/videos/upload/init', async (req: Request, res: Response) => {
     try {
       const { filename, mimeType, sizeBytes, durationSeconds, width, height } =
@@ -576,10 +1187,13 @@ async function startServer() {
       const dir = getVideoDir(videoId);
       await fsp.mkdir(dir, { recursive: true });
       await fsp.mkdir(path.join(dir, 'frames'), { recursive: true });
+      await fsp.mkdir(path.join(dir, 'clips'), { recursive: true });
 
       const ext = getSafeExtension(filename, mimeType || 'video/mp4');
       const sourcePath = path.join(dir, `source${ext}`);
-      await fsp.writeFile(sourcePath, Buffer.alloc(0));
+      const fh = await fsp.open(sourcePath, 'w');
+      await fh.truncate(sizeBytes);
+      await fh.close();
 
       const meta: VideoMetadata = {
         videoId,
@@ -599,17 +1213,15 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error:
-          err instanceof Error
-            ? err.message
-            : 'No se pudo iniciar la subida.',
+          err instanceof Error ? err.message : 'No se pudo iniciar la subida.',
       });
     }
   });
 
-  // 2. Receive binary chunk (up to 16 MB per chunk to bypass proxy limits)
+  // 2. Receive binary chunk at exact byte offset (supports parallel concurrent chunks)
   app.post(
     '/api/videos/:videoId/upload/chunk',
-    express.raw({ type: 'application/octet-stream', limit: '16mb' }),
+    express.raw({ type: 'application/octet-stream', limit: '24mb' }),
     async (req: Request, res: Response) => {
       try {
         const videoId = String(req.params.videoId);
@@ -623,7 +1235,20 @@ async function startServer() {
           res.status(400).json({ error: 'Fragmento binario inválido.' });
           return;
         }
-        await fsp.appendFile(sourcePath, body);
+
+        const offsetHeader = req.headers['x-chunk-offset'];
+        if (offsetHeader !== undefined) {
+          const offset = Math.max(0, Number(offsetHeader) || 0);
+          const fh = await fsp.open(sourcePath, 'r+');
+          try {
+            await fh.write(body, 0, body.length, offset);
+          } finally {
+            await fh.close();
+          }
+        } else {
+          await fsp.appendFile(sourcePath, body);
+        }
+
         res.json({ ok: true, receivedBytes: body.length });
       } catch (err) {
         res.status(500).json({
@@ -637,88 +1262,97 @@ async function startServer() {
   );
 
   // 3. Complete upload & verify metadata with ffprobe
-  app.post('/api/videos/:videoId/upload/complete', async (req: Request, res: Response) => {
-    try {
-      const videoId = String(req.params.videoId);
-      const meta = await readMeta(videoId);
-      const sourcePath = await findSourceFile(videoId);
-      if (!meta || !sourcePath) {
-        res.status(404).json({ error: 'Video no encontrado.' });
-        return;
-      }
+  app.post(
+    '/api/videos/:videoId/upload/complete',
+    async (req: Request, res: Response) => {
+      try {
+        const videoId = String(req.params.videoId);
+        const meta = await readMeta(videoId);
+        const sourcePath = await findSourceFile(videoId);
+        if (!meta || !sourcePath) {
+          res.status(404).json({ error: 'Video no encontrado.' });
+          return;
+        }
 
-      const probed = await probeVideo(sourcePath);
-      const finalDuration = probed.durationSeconds || meta.durationSeconds;
+        const probed = await probeVideo(sourcePath);
+        const finalDuration = probed.durationSeconds || meta.durationSeconds;
 
-      if (finalDuration > MAX_DURATION_SECONDS) {
-        await fsp.rm(getVideoDir(videoId), { recursive: true, force: true });
-        res.status(400).json({
-          error: 'El video supera la duración máxima permitida de 50 minutos.',
+        if (finalDuration > MAX_DURATION_SECONDS) {
+          await fsp.rm(getVideoDir(videoId), { recursive: true, force: true });
+          res.status(400).json({
+            error:
+              'El video supera la duración máxima permitida de 50 minutos.',
+          });
+          return;
+        }
+
+        const updated: VideoMetadata = {
+          ...meta,
+          durationSeconds: finalDuration,
+          width: probed.width || meta.width,
+          height: probed.height || meta.height,
+          stage: 'idle',
+          stageMessage: 'Video listo para procesar.',
+        };
+        await writeMeta(updated);
+        res.json(updated);
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo validar el video subido.',
         });
-        return;
       }
-
-      const updated: VideoMetadata = {
-        ...meta,
-        durationSeconds: finalDuration,
-        width: probed.width || meta.width,
-        height: probed.height || meta.height,
-        stage: 'idle',
-        stageMessage: 'Video listo para analizar.',
-      };
-      await writeMeta(updated);
-      res.json(updated);
-    } catch (err) {
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'No se pudo validar el video subido.',
-      });
     }
-  });
+  );
 
-  // 4. Start asynchronous Gemini video analysis
-  app.post('/api/videos/:videoId/analyze', async (req: Request, res: Response) => {
-    try {
-      const videoId = String(req.params.videoId);
-      const meta = await readMeta(videoId);
-      if (!meta) {
-        res.status(404).json({ error: 'Video no encontrado.' });
-        return;
+  // 4. Start automatic Gemini analysis + parallel FFmpeg clip/thumbnail generation
+  app.post(
+    '/api/videos/:videoId/analyze',
+    async (req: Request, res: Response) => {
+      try {
+        const videoId = String(req.params.videoId);
+        const meta = await readMeta(videoId);
+        if (!meta) {
+          res.status(404).json({ error: 'Video no encontrado.' });
+          return;
+        }
+
+        if (
+          [
+            'preparing',
+            'uploading_gemini',
+            'processing_gemini',
+            'analyzing',
+            'rendering_clips',
+          ].includes(meta.stage)
+        ) {
+          res.status(202).json(meta);
+          return;
+        }
+
+        const options = req.body as AnalyzeRequest;
+        const updated: VideoMetadata = {
+          ...meta,
+          stage: 'preparing',
+          stageMessage: 'Iniciando procesamiento rápido...',
+          error: undefined,
+        };
+        await writeMeta(updated);
+
+        void runVideoAnalysisPipeline(videoId, options);
+        res.status(202).json(updated);
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo iniciar el procesamiento.',
+        });
       }
-
-      if (
-        meta.stage === 'preparing' ||
-        meta.stage === 'uploading_gemini' ||
-        meta.stage === 'processing_gemini' ||
-        meta.stage === 'analyzing'
-      ) {
-        res.status(202).json(meta);
-        return;
-      }
-
-      const options = req.body as AnalyzeRequest;
-      const updated: VideoMetadata = {
-        ...meta,
-        stage: 'preparing',
-        stageMessage: 'Iniciando análisis del video...',
-        error: undefined,
-      };
-      await writeMeta(updated);
-
-      // Run in background without blocking HTTP response
-      void runVideoAnalysisPipeline(videoId, options);
-      res.status(202).json(updated);
-    } catch (err) {
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'No se pudo iniciar el análisis.',
-      });
     }
-  });
+  );
 
   // 5. Poll job status
   app.get('/api/videos/:videoId/status', async (req: Request, res: Response) => {
@@ -746,28 +1380,7 @@ async function startServer() {
       const cacheKey = `${t.toFixed(1)}_${w}.jpg`;
       const framePath = path.join(getVideoDir(videoId), 'frames', cacheKey);
 
-      try {
-        await fsp.access(framePath);
-      } catch {
-        await runProcess(
-          'ffmpeg',
-          [
-            '-y',
-            '-ss',
-            t.toFixed(2),
-            '-i',
-            sourcePath,
-            '-frames:v',
-            '1',
-            '-vf',
-            `scale='min(${w},iw)':-2`,
-            '-q:v',
-            '2',
-            framePath,
-          ],
-          20_000
-        );
-      }
+      await extractFrameToFile(sourcePath, framePath, t, w);
 
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -782,100 +1395,703 @@ async function startServer() {
     }
   });
 
-  // 7. Export trimmed MP4 clip from original HD source
-  app.post('/api/videos/:videoId/export-clip', async (req: Request, res: Response) => {
-    const videoId = String(req.params.videoId);
-    const exportId = crypto.randomUUID().slice(0, 8);
-    const outputPath = path.join(getVideoDir(videoId), `export_${exportId}.mp4`);
+  // 7. Instant download for pre-rendered clip MP4
+  app.get(
+    '/api/videos/:videoId/clips/:clipId/download',
+    async (req: Request, res: Response) => {
+      try {
+        const videoId = String(req.params.videoId);
+        const clipId = String(req.params.clipId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const format: ClipFormat =
+          req.query.format === 'vertical' ? 'vertical' : 'original';
 
+        const meta = await readMeta(videoId);
+        const sourcePath = await findSourceFile(videoId);
+        if (!meta || !sourcePath) {
+          res.status(404).json({ error: 'Clip no encontrado.' });
+          return;
+        }
+
+        const clip = meta.analysis?.clips.find((c) => c.id === clipId);
+        if (!clip) {
+          res.status(404).json({ error: 'Clip no encontrado.' });
+          return;
+        }
+
+        const start = Number(req.query.start ?? clip.startSeconds);
+        const end = Number(req.query.end ?? clip.endSeconds);
+        const isExactPreRendered =
+          Math.abs(start - clip.startSeconds) < 0.2 &&
+          Math.abs(end - clip.endSeconds) < 0.2;
+
+        const clipsDir = path.join(getVideoDir(videoId), 'clips');
+        await fsp.mkdir(clipsDir, { recursive: true });
+        const cachedPath = path.join(clipsDir, `${clipId}_${format}.mp4`);
+
+        let fileToSend = cachedPath;
+        if (!(isExactPreRendered && fs.existsSync(cachedPath))) {
+          const customPath = isExactPreRendered
+            ? cachedPath
+            : path.join(
+                clipsDir,
+                `${clipId}_${format}_${Math.round(start)}_${Math.round(end)}.mp4`
+              );
+          if (!fs.existsSync(customPath)) {
+            await renderClipToFile(sourcePath, customPath, start, end, format);
+          }
+          fileToSend = customPath;
+        }
+
+        const safeTitle = sanitizeFilenameForHeader(clip.title);
+        const suffix = format === 'vertical' ? '9x16' : '16x9';
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeTitle}_${suffix}.mp4"`
+        );
+        fs.createReadStream(fileToSend).pipe(res);
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo descargar el clip MP4.',
+        });
+      }
+    }
+  );
+
+  // 8. Export any custom/manual clip MP4 on demand
+  app.post(
+    '/api/videos/:videoId/export-clip',
+    async (req: Request, res: Response) => {
+      const videoId = String(req.params.videoId);
+      const exportId = crypto.randomUUID().slice(0, 8);
+      const outputPath = path.join(
+        getVideoDir(videoId),
+        `export_${exportId}.mp4`
+      );
+
+      try {
+        const sourcePath = await findSourceFile(videoId);
+        if (!sourcePath) {
+          res.status(404).json({ error: 'Video no encontrado.' });
+          return;
+        }
+
+        const { startSeconds, endSeconds, format, title } = req.body as {
+          startSeconds: number;
+          endSeconds: number;
+          format: ClipFormat;
+          title?: string;
+        };
+
+        await renderClipToFile(
+          sourcePath,
+          outputPath,
+          startSeconds,
+          endSeconds,
+          format || 'original'
+        );
+
+        const safeTitle = sanitizeFilenameForHeader(title || 'clip');
+        const suffix = format === 'vertical' ? '9x16' : '16x9';
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeTitle}_${suffix}.mp4"`
+        );
+
+        const stream = fs.createReadStream(outputPath);
+        stream.on('close', () => {
+          fsp.rm(outputPath, { force: true }).catch(() => {});
+        });
+        stream.pipe(res);
+      } catch (err) {
+        await fsp.rm(outputPath, { force: true }).catch(() => {});
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo exportar el clip MP4.',
+        });
+      }
+    }
+  );
+
+  // 9b. Start asynchronous memory-safe merge job for all/selected rescued clips
+  app.post(
+    '/api/videos/:videoId/clips/merge',
+    async (req: Request, res: Response) => {
+      const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
+      const mergeId = crypto.randomUUID().slice(0, 10);
+      const mergesRoot = path.join(getVideoDir(videoId), 'merges');
+      const mergeWorkDir = path.join(mergesRoot, mergeId);
+      const statusPath = path.join(mergeWorkDir, 'status.json');
+
+      try {
+        const meta = await readMeta(videoId);
+        const sourcePath = await findSourceFile(videoId);
+        if (!meta || !sourcePath) {
+          res.status(404).json({ error: 'Video no encontrado.' });
+          return;
+        }
+
+        const body = req.body as {
+          clips?: Array<{
+            id?: string;
+            startSeconds?: number;
+            endSeconds?: number;
+            title?: string;
+          }>;
+          format?: ClipFormat;
+          sortOrder?: 'chronological' | 'current';
+        };
+
+        const rawClips = Array.isArray(body?.clips) ? body.clips : [];
+        if (rawClips.length < 2) {
+          res.status(400).json({
+            error: 'Se necesitan al menos 2 clips para unirlos en un solo video.',
+          });
+          return;
+        }
+
+        const format: ClipFormat =
+          body?.format === 'vertical' ? 'vertical' : 'original';
+        const maxDur = Math.max(meta.durationSeconds || 3005, 10);
+
+        const sanitizedClips = rawClips
+          .slice(0, 30)
+          .map((item, idx) => {
+            const rawStart = Math.max(0, Number(item.startSeconds) || 0);
+            const safeStart = Math.min(rawStart, Math.max(0, maxDur - 1));
+            const rawEnd = Number(item.endSeconds) || safeStart + 5;
+            const safeEnd = Math.min(maxDur, Math.max(safeStart + 1, rawEnd));
+            return {
+              id: String(item.id || `seg_${idx}`).replace(/[^a-zA-Z0-9_-]/g, ''),
+              startSeconds: safeStart,
+              endSeconds: safeEnd,
+              index: idx,
+            };
+          });
+
+        const orderedClips =
+          body?.sortOrder === 'current'
+            ? sanitizedClips
+            : [...sanitizedClips].sort(
+                (a, b) =>
+                  a.startSeconds - b.startSeconds || a.endSeconds - b.endSeconds
+              );
+
+        await fsp.rm(mergesRoot, { recursive: true, force: true }).catch(() => {});
+        await fsp.mkdir(mergeWorkDir, { recursive: true });
+
+        const initialStatus = {
+          mergeId,
+          status: 'processing',
+          message: `Preparando ${orderedClips.length} clips para unir...`,
+          completedSegments: 0,
+          totalSegments: orderedClips.length,
+        };
+        await fsp.writeFile(statusPath, JSON.stringify(initialStatus));
+
+        // Run FFmpeg work asynchronously with concurrency = 1 to prevent memory spikes / server crashes
+        void (async () => {
+          const writeStatus = async (payload: Record<string, unknown>) => {
+            await fsp
+              .writeFile(statusPath, JSON.stringify(payload))
+              .catch(() => {});
+          };
+
+          try {
+            const latestMeta = (await readMeta(videoId)) || meta;
+            const clipsDir = path.join(getVideoDir(videoId), 'clips');
+            const segmentPaths: string[] = [];
+
+            for (let i = 0; i < orderedClips.length; i++) {
+              const item = orderedClips[i];
+              await writeStatus({
+                mergeId,
+                status: 'processing',
+                message: `Preparando clip ${i + 1} de ${orderedClips.length}...`,
+                completedSegments: i,
+                totalSegments: orderedClips.length,
+              });
+
+              const storedClip = latestMeta.analysis?.clips.find(
+                (c) => c.id === item.id
+              );
+              const matchesStored =
+                storedClip &&
+                storedClip.ready === true &&
+                Math.abs(storedClip.startSeconds - item.startSeconds) < 0.25 &&
+                Math.abs(storedClip.endSeconds - item.endSeconds) < 0.25;
+
+              const preRenderedCandidate = path.join(
+                clipsDir,
+                `${item.id}_${format}.mp4`
+              );
+              const customCachedCandidate = path.join(
+                clipsDir,
+                `${item.id}_${format}_${Math.round(item.startSeconds)}_${Math.round(item.endSeconds)}.mp4`
+              );
+
+              if (matchesStored && fs.existsSync(preRenderedCandidate)) {
+                segmentPaths.push(preRenderedCandidate);
+                continue;
+              }
+              if (fs.existsSync(customCachedCandidate)) {
+                segmentPaths.push(customCachedCandidate);
+                continue;
+              }
+
+              const tempSegPath = path.join(
+                mergeWorkDir,
+                `seg_${String(i).padStart(2, '0')}.mp4`
+              );
+              await renderClipToFile(
+                sourcePath,
+                tempSegPath,
+                item.startSeconds,
+                item.endSeconds,
+                format
+              );
+              segmentPaths.push(tempSegPath);
+            }
+
+            await writeStatus({
+              mergeId,
+              status: 'processing',
+              message: 'Uniendo todos los clips en un solo archivo MP4...',
+              completedSegments: orderedClips.length,
+              totalSegments: orderedClips.length,
+            });
+
+            const listPath = path.join(mergeWorkDir, 'concat_list.txt');
+            const listBody = segmentPaths
+              .map((segPath) => `file '${segPath.replace(/'/g, "'\\''")}'`)
+              .join('\n');
+            await fsp.writeFile(listPath, `${listBody}\n`, 'utf-8');
+
+            const tmpMergedPath = path.join(mergeWorkDir, 'merged.tmp.mp4');
+            const mergedPath = path.join(mergeWorkDir, 'merged.mp4');
+            try {
+              await runProcess(
+                'ffmpeg',
+                [
+                  '-y',
+                  '-f',
+                  'concat',
+                  '-safe',
+                  '0',
+                  '-i',
+                  listPath,
+                  '-c',
+                  'copy',
+                  '-movflags',
+                  '+faststart',
+                  tmpMergedPath,
+                ],
+                5 * 60 * 1000
+              );
+            } catch {
+              await fsp.rm(tmpMergedPath, { force: true }).catch(() => {});
+              await runProcess(
+                'ffmpeg',
+                [
+                  '-y',
+                  '-f',
+                  'concat',
+                  '-safe',
+                  '0',
+                  '-i',
+                  listPath,
+                  '-c:v',
+                  'libx264',
+                  '-preset',
+                  'ultrafast',
+                  '-tune',
+                  'zerolatency',
+                  '-crf',
+                  '23',
+                  '-pix_fmt',
+                  'yuv420p',
+                  '-threads',
+                  '2',
+                  '-max_muxing_queue_size',
+                  '1024',
+                  '-c:a',
+                  'aac',
+                  '-b:a',
+                  '128k',
+                  '-ar',
+                  '48000',
+                  '-ac',
+                  '2',
+                  '-movflags',
+                  '+faststart',
+                  tmpMergedPath,
+                ],
+                10 * 60 * 1000
+              );
+            }
+
+            await fsp.rename(tmpMergedPath, mergedPath);
+
+            await Promise.all([
+              fsp.rm(listPath, { force: true }).catch(() => {}),
+              ...segmentPaths
+                .filter((p) => p.startsWith(mergeWorkDir))
+                .map((p) => fsp.rm(p, { force: true }).catch(() => {})),
+            ]);
+
+            const stat = await fsp.stat(mergedPath);
+            const probedMerged = await probeVideo(mergedPath).catch(() => ({
+              durationSeconds: orderedClips.reduce(
+                (sum, c) => sum + (c.endSeconds - c.startSeconds),
+                0
+              ),
+              width: 0,
+              height: 0,
+            }));
+
+            const baseName = sanitizeFilenameForHeader(
+              path.parse(meta.filename).name
+            );
+            const suffix = format === 'vertical' ? '9x16' : '16x9';
+            const downloadFilename = `${baseName}_clips_unidos_${suffix}.mp4`;
+
+            await writeStatus({
+              mergeId,
+              status: 'completed',
+              message: 'Video unido listo.',
+              filename: downloadFilename,
+              sizeBytes: stat.size,
+              clipCount: orderedClips.length,
+              totalDurationSeconds: probedMerged.durationSeconds,
+              format,
+              previewUrl: `/api/videos/${videoId}/merges/${mergeId}`,
+              downloadUrl: `/api/videos/${videoId}/merges/${mergeId}?download=1&name=${encodeURIComponent(downloadFilename)}`,
+            });
+          } catch (bgErr) {
+            await writeStatus({
+              mergeId,
+              status: 'error',
+              error:
+                bgErr instanceof Error
+                  ? bgErr.message
+                  : 'No se pudieron unir los clips en un solo MP4.',
+            });
+          }
+        })();
+
+        res.status(202).json(initialStatus);
+      } catch (err) {
+        await fsp.rm(mergeWorkDir, { recursive: true, force: true }).catch(() => {});
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudieron unir los clips en un solo MP4.',
+        });
+      }
+    }
+  );
+
+  // 9c. Poll merge job status
+  app.get(
+    '/api/videos/:videoId/merges/:mergeId/status',
+    async (req: Request, res: Response) => {
+      try {
+        const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const mergeId = String(req.params.mergeId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const statusPath = path.join(
+          getVideoDir(videoId),
+          'merges',
+          mergeId,
+          'status.json'
+        );
+        if (!fs.existsSync(statusPath)) {
+          res.status(404).json({ error: 'Proceso de unión no encontrado.' });
+          return;
+        }
+        const raw = await fsp.readFile(statusPath, 'utf-8');
+        res.json(JSON.parse(raw));
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Error consultando el estado de unión.',
+        });
+      }
+    }
+  );
+
+  // 9d. Stream or download merged MP4 video (supports HTTP Range for preview scrubbing)
+  app.get(
+    '/api/videos/:videoId/merges/:mergeId',
+    async (req: Request, res: Response) => {
+      try {
+        const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const mergeId = String(req.params.mergeId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const mergedPath = path.join(
+          getVideoDir(videoId),
+          'merges',
+          mergeId,
+          'merged.mp4'
+        );
+
+        if (!fs.existsSync(mergedPath)) {
+          res.status(404).json({ error: 'Video unido no encontrado o expirado.' });
+          return;
+        }
+
+        const isDownload = req.query.download === '1';
+        if (isDownload) {
+          const requestedName =
+            typeof req.query.name === 'string' && req.query.name
+              ? sanitizeFilenameForHeader(path.parse(req.query.name).name) + '.mp4'
+              : 'clips_unidos.mp4';
+          res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${requestedName}"`
+          );
+        }
+
+        res.setHeader('Content-Type', 'video/mp4');
+        res.sendFile(mergedPath);
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo cargar el video unido.',
+        });
+      }
+    }
+  );
+
+  // 10. Download any single video capture/miniatura directly as MP4
+  app.get('/api/videos/:videoId/frame-mp4', async (req: Request, res: Response) => {
     try {
+      const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
       const sourcePath = await findSourceFile(videoId);
       if (!sourcePath) {
         res.status(404).json({ error: 'Video no encontrado.' });
         return;
       }
 
-      const { startSeconds, endSeconds, format, title } = req.body as {
-        startSeconds: number;
-        endSeconds: number;
-        format: 'original' | 'vertical';
-        title?: string;
-      };
+      const t = Math.max(0, Number(req.query.t) || 0);
+      const rawAspect = String(req.query.aspect || '16:9');
+      const aspect: AspectPreset =
+        rawAspect === '9:16' || rawAspect === '1:1' ? rawAspect : '16:9';
+      const aspectKey = aspect.replace(':', 'x');
 
-      const start = Math.max(0, Number(startSeconds) || 0);
-      const end = Math.max(start + 1, Number(endSeconds) || start + 5);
-      const duration = Math.min(end - start, 300); // max 5-min clip export
+      const framesDir = path.join(getVideoDir(videoId), 'frames');
+      await fsp.mkdir(framesDir, { recursive: true });
 
-      const args = [
-        '-y',
-        '-ss',
-        start.toFixed(2),
-        '-i',
-        sourcePath,
-        '-t',
-        duration.toFixed(2),
-      ];
+      const framePath = path.join(framesDir, `${t.toFixed(1)}_1280.jpg`);
+      await extractFrameToFile(sourcePath, framePath, t, 1280);
 
-      if (format === 'vertical') {
-        args.push(
-          '-vf',
-          "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=1080:1920:flags=lanczos"
-        );
-      } else {
-        args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+      const mp4Path = path.join(framesDir, `${t.toFixed(1)}_${aspectKey}.mp4`);
+      if (!fs.existsSync(mp4Path)) {
+        await renderImageToMp4(framePath, mp4Path, aspect, 4);
       }
 
-      args.push(
-        '-c:v',
-        'libx264',
-        '-preset',
-        'fast',
-        '-crf',
-        '20',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-movflags',
-        '+faststart',
-        outputPath
+      const safeName = sanitizeFilenameForHeader(
+        typeof req.query.name === 'string' && req.query.name
+          ? req.query.name
+          : `captura_${formatTimecode(t).replace(/:/g, '-')}`
       );
-
-      await runProcess('ffmpeg', args, 5 * 60 * 1000);
-
-      const safeTitle = sanitizeFilenameForHeader(title || 'clip');
-      const suffix = format === 'vertical' ? '9x16' : '16x9';
-      const downloadName = `${safeTitle}_${suffix}.mp4`;
-
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${downloadName}"`
+        `attachment; filename="${safeName}_${aspectKey}.mp4"`
       );
-
-      const stream = fs.createReadStream(outputPath);
-      stream.on('close', () => {
-        fsp.rm(outputPath, { force: true }).catch(() => {});
-      });
-      stream.pipe(res);
+      res.sendFile(mp4Path);
     } catch (err) {
-      await fsp.rm(outputPath, { force: true }).catch(() => {});
       res.status(500).json({
         error:
           err instanceof Error
             ? err.message
-            : 'No se pudo exportar el clip MP4.',
+            : 'No se pudo exportar la captura en MP4.',
       });
     }
   });
 
-  // Frontend serving (Vite middleware in dev, static dist in production)
+  // 10b. Combine multiple miniaturas into a crisp collage image (PNG and JPG)
+  app.post(
+    '/api/videos/:videoId/thumbnails/collage',
+    async (req: Request, res: Response) => {
+      const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
+      const collageId = crypto.randomUUID().slice(0, 10);
+      const collagesRoot = path.join(getVideoDir(videoId), 'collages');
+      const collageWorkDir = path.join(collagesRoot, collageId);
+
+      try {
+        const meta = await readMeta(videoId);
+        const sourcePath = await findSourceFile(videoId);
+        if (!meta || !sourcePath) {
+          res.status(404).json({ error: 'Video no encontrado.' });
+          return;
+        }
+
+        const body = req.body as {
+          thumbnails?: Array<{
+            id?: string;
+            timestampSeconds?: number;
+            label?: string;
+          }>;
+          aspect?: AspectPreset;
+        };
+
+        const rawThumbs = Array.isArray(body?.thumbnails) ? body.thumbnails : [];
+        if (rawThumbs.length < 2) {
+          res.status(400).json({
+            error: 'Se necesitan al menos 2 miniaturas para crear un collage.',
+          });
+          return;
+        }
+
+        const rawAspect = String(body?.aspect || '16:9');
+        const aspect: AspectPreset =
+          rawAspect === '9:16' || rawAspect === '1:1' ? rawAspect : '16:9';
+        const aspectKey = aspect.replace(':', 'x');
+        const maxDur = Math.max(meta.durationSeconds || 3005, 1);
+
+        const items = rawThumbs.slice(0, 12).map((t) => ({
+          timestampSeconds: Math.min(
+            maxDur,
+            Math.max(0, Number(t.timestampSeconds) || 0)
+          ),
+        }));
+
+        await fsp.rm(collagesRoot, { recursive: true, force: true }).catch(() => {});
+        await fsp.mkdir(collageWorkDir, { recursive: true });
+        const framesDir = path.join(getVideoDir(videoId), 'frames');
+        await fsp.mkdir(framesDir, { recursive: true });
+
+        const framePaths: string[] = new Array(items.length);
+        await Promise.all(
+          items.map(async (item, idx) => {
+            const framePath = path.join(
+              framesDir,
+              `${item.timestampSeconds.toFixed(1)}_1280.jpg`
+            );
+            await extractFrameToFile(
+              sourcePath,
+              framePath,
+              item.timestampSeconds,
+              1280
+            );
+            framePaths[idx] = framePath;
+          })
+        );
+
+        const collageJpgPath = path.join(collageWorkDir, 'collage.jpg');
+        const collagePngPath = path.join(collageWorkDir, 'collage.png');
+        const { jpgBytes, pngBytes } = await renderCollageImages(
+          framePaths,
+          collageJpgPath,
+          collagePngPath,
+          aspect
+        );
+
+        const baseName = sanitizeFilenameForHeader(
+          path.parse(meta.filename).name
+        );
+        const jpgFilename = `${baseName}_collage_miniaturas_${aspectKey}.jpg`;
+        const pngFilename = `${baseName}_collage_miniaturas_${aspectKey}.png`;
+
+        res.json({
+          collageId,
+          thumbCount: items.length,
+          aspect,
+          previewUrl: `/api/videos/${videoId}/collages/${collageId}?format=jpg`,
+          jpg: {
+            filename: jpgFilename,
+            sizeBytes: jpgBytes,
+            downloadUrl: `/api/videos/${videoId}/collages/${collageId}?format=jpg&download=1&name=${encodeURIComponent(jpgFilename)}`,
+          },
+          png: {
+            filename: pngFilename,
+            sizeBytes: pngBytes,
+            downloadUrl: `/api/videos/${videoId}/collages/${collageId}?format=png&download=1&name=${encodeURIComponent(pngFilename)}`,
+          },
+        });
+      } catch (err) {
+        await fsp.rm(collageWorkDir, { recursive: true, force: true }).catch(() => {});
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo crear el collage de miniaturas.',
+        });
+      }
+    }
+  );
+
+  // 10c. Serve or download generated thumbnail collage in PNG or JPG
+  app.get(
+    '/api/videos/:videoId/collages/:collageId',
+    async (req: Request, res: Response) => {
+      try {
+        const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const collageId = String(req.params.collageId).replace(/[^a-zA-Z0-9_-]/g, '');
+        const isPng = req.query.format === 'png';
+        const ext = isPng ? 'png' : 'jpg';
+        const collagePath = path.join(
+          getVideoDir(videoId),
+          'collages',
+          collageId,
+          `collage.${ext}`
+        );
+
+        if (!fs.existsSync(collagePath)) {
+          res.status(404).json({ error: 'Collage no encontrado o expirado.' });
+          return;
+        }
+
+        if (req.query.download === '1') {
+          const requestedName =
+            typeof req.query.name === 'string' && req.query.name
+              ? `${sanitizeFilenameForHeader(path.parse(req.query.name).name)}.${ext}`
+              : `collage_miniaturas.${ext}`;
+          res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${requestedName}"`
+          );
+        }
+
+        res.setHeader('Content-Type', isPng ? 'image/png' : 'image/jpeg');
+        res.sendFile(collagePath);
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo cargar el collage.',
+        });
+      }
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+    void Promise.allSettled([
+      vite.transformRequest('/src/main.tsx'),
+      vite.transformRequest('/src/App.tsx'),
+      vite.transformRequest('/src/index.css'),
+    ]);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));

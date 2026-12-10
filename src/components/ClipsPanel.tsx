@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Download,
@@ -8,9 +8,12 @@ import {
   Plus,
   Loader2,
   Film,
+  SlidersHorizontal,
+  Layers,
+  X,
 } from 'lucide-react';
 import type { AnalyzedClip, ClipFormat } from '../types/studio';
-import { formatTimecode } from '../utils/format';
+import { formatBytes, formatTimecode } from '../utils/format';
 
 interface ClipsPanelProps {
   videoId: string;
@@ -18,6 +21,7 @@ interface ClipsPanelProps {
   clips: AnalyzedClip[];
   activeClipId: string | null;
   defaultFormat: ClipFormat;
+  isRenderingClips: boolean;
   onPlayClip: (clip: AnalyzedClip) => void;
   onUpdateClipRange: (clipId: string, startSeconds: number, endSeconds: number) => void;
 }
@@ -28,15 +32,46 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
   clips,
   activeClipId,
   defaultFormat,
+  isRenderingClips,
   onPlayClip,
   onUpdateClipRange,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('Todos');
   const [exportFormats, setExportFormats] = useState<Record<string, ClipFormat>>({});
-  const [exportingId, setExportingId] = useState<string | null>(null);
+  const [expandedEditorIds, setExpandedEditorIds] = useState<Record<string, boolean>>({});
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const [mergeFormat, setMergeFormat] = useState<ClipFormat>(defaultFormat);
+  const [isMerging, setIsMerging] = useState(false);
+  const [mergeProgressMessage, setMergeProgressMessage] = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setMergeFormat(defaultFormat);
+    setMergedResult(null);
+    setMergeProgressMessage(null);
+  }, [defaultFormat, videoId]);
+
+  const [mergedResult, setMergedResult] = useState<{
+    mergeId: string;
+    filename: string;
+    sizeBytes: number;
+    clipCount: number;
+    totalDurationSeconds: number;
+    format: ClipFormat;
+    previewUrl: string;
+    downloadUrl: string;
+    signature: string;
+  } | null>(null);
 
   const categories = [
     'Todos',
@@ -48,29 +83,189 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       ? clips
       : clips.filter((c) => c.category === selectedCategory);
 
-  const getClipFormat = (clipId: string): ClipFormat =>
-    exportFormats[clipId] || defaultFormat;
+  const totalVisibleSeconds = visibleClips.reduce(
+    (sum, c) => sum + Math.max(1, Math.round(c.endSeconds - c.startSeconds)),
+    0
+  );
 
-  const handleExport = async (clip: AnalyzedClip) => {
-    setExportingId(clip.id);
+  const currentMergeSignature = `${selectedCategory}:${mergeFormat}:${visibleClips
+    .map((c) => `${c.id}@${c.startSeconds}-${c.endSeconds}`)
+    .join('|')}`;
+
+  const activeMergedResult =
+    mergedResult && mergedResult.signature === currentMergeSignature
+      ? mergedResult
+      : null;
+
+  const getClipFormat = (clip: AnalyzedClip): ClipFormat =>
+    exportFormats[clip.id] || clip.renderedFormat || defaultFormat;
+
+  const handleMergeClips = async () => {
+    if (visibleClips.length < 2 || isMerging) return;
+    setIsMerging(true);
     setExportError(null);
-    const format = getClipFormat(clip.id);
+    setMergeProgressMessage(`Preparando ${visibleClips.length} clips para unir...`);
 
     try {
-      const response = await fetch(`/api/videos/${videoId}/export-clip`, {
+      const response = await fetch(`/api/videos/${videoId}/clips/merge`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          startSeconds: clip.startSeconds,
-          endSeconds: clip.endSeconds,
-          format,
-          title: clip.title,
+          clips: visibleClips.map((c) => ({
+            id: c.id,
+            startSeconds: c.startSeconds,
+            endSeconds: c.endSeconds,
+            title: c.title,
+          })),
+          format: mergeFormat,
+          sortOrder: 'chronological',
         }),
       });
 
+      type MergeStatusPayload = {
+        mergeId?: string;
+        status?: 'processing' | 'completed' | 'error';
+        message?: string;
+        filename?: string;
+        sizeBytes?: number;
+        clipCount?: number;
+        totalDurationSeconds?: number;
+        format?: ClipFormat;
+        previewUrl?: string;
+        downloadUrl?: string;
+        error?: string;
+      };
+
+      const initialData = (await response.json().catch(() => ({}))) as MergeStatusPayload;
+
+      if (!response.ok || !initialData.mergeId) {
+        throw new Error(
+          initialData.error || 'No se pudieron unir los clips en un solo MP4.'
+        );
+      }
+
+      if (initialData.message && isMountedRef.current) {
+        setMergeProgressMessage(initialData.message);
+      }
+
+      let finalData: MergeStatusPayload = initialData;
+      const mergeId = initialData.mergeId;
+      const startedAt = Date.now();
+      const maxWaitMs = 15 * 60 * 1000;
+
+      while (finalData.status !== 'completed') {
+        if (!isMountedRef.current) return;
+        if (finalData.status === 'error') {
+          throw new Error(
+            finalData.error || 'No se pudieron unir los clips en un solo MP4.'
+          );
+        }
+        if (Date.now() - startedAt > maxWaitMs) {
+          throw new Error(
+            'El proceso de unión tardó demasiado. Intenta nuevamente.'
+          );
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        if (!isMountedRef.current) return;
+
+        const pollRes = await fetch(
+          `/api/videos/${videoId}/merges/${mergeId}/status`
+        );
+        const pollData = (await pollRes.json().catch(() => ({}))) as MergeStatusPayload;
+
+        if (!pollRes.ok) {
+          throw new Error(
+            pollData.error || 'Se perdió el seguimiento de la unión de clips.'
+          );
+        }
+
+        if (pollData.message && isMountedRef.current) {
+          setMergeProgressMessage(pollData.message);
+        }
+        finalData = pollData;
+
+        if (finalData.status === 'error') {
+          throw new Error(
+            finalData.error || 'No se pudieron unir los clips en un solo MP4.'
+          );
+        }
+      }
+
+      if (!finalData.downloadUrl || !finalData.previewUrl || !finalData.mergeId) {
+        throw new Error('No se recibió el video unido final.');
+      }
+
+      const result = {
+        mergeId: finalData.mergeId,
+        filename: finalData.filename || 'clips_unidos.mp4',
+        sizeBytes: finalData.sizeBytes || 0,
+        clipCount: finalData.clipCount || visibleClips.length,
+        totalDurationSeconds: finalData.totalDurationSeconds || totalVisibleSeconds,
+        format: finalData.format || mergeFormat,
+        previewUrl: finalData.previewUrl,
+        downloadUrl: finalData.downloadUrl,
+        signature: currentMergeSignature,
+      };
+      if (!isMountedRef.current) return;
+      setMergedResult(result);
+
+      const a = document.createElement('a');
+      a.href = result.downloadUrl;
+      a.download = result.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      if (isMountedRef.current) {
+        setExportError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudieron unir los clips rescatados.'
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsMerging(false);
+        setMergeProgressMessage(null);
+      }
+    }
+  };
+
+  const handleDownloadClip = async (clip: AnalyzedClip) => {
+    setDownloadingId(clip.id);
+    setExportError(null);
+    const format = getClipFormat(clip);
+
+    try {
+      const isManual = clip.id.startsWith('manual-');
+      let response: Response;
+
+      if (isManual) {
+        response = await fetch(`/api/videos/${videoId}/export-clip`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            startSeconds: clip.startSeconds,
+            endSeconds: clip.endSeconds,
+            format,
+            title: clip.title,
+          }),
+        });
+      } else {
+        const params = new URLSearchParams({
+          format,
+          start: String(clip.startSeconds),
+          end: String(clip.endSeconds),
+        });
+        response = await fetch(
+          `/api/videos/${videoId}/clips/${clip.id}/download?${params.toString()}`
+        );
+      }
+
       if (!response.ok) {
         const errData = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errData.error || 'No se pudo exportar el clip MP4.');
+        throw new Error(errData.error || 'No se pudo descargar el clip MP4.');
       }
 
       const blob = await response.blob();
@@ -86,10 +281,10 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       URL.revokeObjectURL(url);
     } catch (err) {
       setExportError(
-        err instanceof Error ? err.message : 'Error al generar la descarga.'
+        err instanceof Error ? err.message : 'Error al descargar el clip.'
       );
     } finally {
-      setExportingId(null);
+      setDownloadingId(null);
     }
   };
 
@@ -130,10 +325,10 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-10 text-center">
         <Film className="mx-auto h-8 w-8 text-slate-500" />
         <h3 className="mt-3 font-display text-base font-semibold text-white">
-          Aún no hay clips en esta vista
+          Aún no hay clips generados
         </h3>
         <p className="mt-1.5 mx-auto max-w-md text-sm text-slate-400">
-          Ejecuta el análisis de video o marca inicio y fin directamente en el reproductor para guardar tus propios clips.
+          Estamos analizando el video automáticamente. En cuanto detectemos los mejores momentos aparecerán aquí listos para descargar.
         </p>
       </div>
     );
@@ -141,7 +336,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Category Filter Bar */}
+      {/* Top Action & Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-1 rounded-lg border border-white/[0.06] bg-[#11151D] p-1">
           {categories.map((cat) => (
@@ -160,10 +355,122 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
           ))}
         </div>
 
-        <span className="font-mono text-xs text-slate-400">
-          {visibleClips.length} {visibleClips.length === 1 ? 'clip' : 'clips'}
-        </span>
+        <div className="text-xs font-mono tabular-nums text-slate-400">
+          {visibleClips.length} {visibleClips.length === 1 ? 'clip MP4' : 'clips MP4'}
+        </div>
       </div>
+
+      {visibleClips.length >= 2 && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-4 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              <h3 className="font-display text-sm font-semibold text-white">
+                Unir clips rescatados en un solo video
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400 font-mono tabular-nums">
+                {visibleClips.length} clips en orden cronológico · Duración combinada{' '}
+                {formatTimecode(totalVisibleSeconds)}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#090B0F] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMergeFormat('original')}
+                  disabled={isMerging}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
+                    mergeFormat === 'original'
+                      ? 'bg-[#1D2534] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  16:9
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMergeFormat('vertical')}
+                  disabled={isMerging}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
+                    mergeFormat === 'vertical'
+                      ? 'bg-[#1D2534] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  9:16
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleMergeClips}
+                disabled={isMerging}
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {isMerging ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span className="truncate max-w-[260px]">
+                      {mergeProgressMessage || `Uniendo ${visibleClips.length} clips...`}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>
+                      {selectedCategory === 'Todos'
+                        ? 'Unir todos en 1 MP4'
+                        : `Unir ${visibleClips.length} en 1 MP4`}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {activeMergedResult && (
+            <div className="mt-4 border-t border-white/[0.06] pt-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-slate-300 font-mono tabular-nums">
+                  <span className="font-sans font-medium text-emerald-400">
+                    Video unido listo
+                  </span>{' '}
+                  · {activeMergedResult.clipCount} clips ·{' '}
+                  {formatTimecode(activeMergedResult.totalDurationSeconds)} ·{' '}
+                  {formatBytes(activeMergedResult.sizeBytes)}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={activeMergedResult.downloadUrl}
+                    download={activeMergedResult.filename}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-500 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Descargar MP4 unido</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setMergedResult(null)}
+                    aria-label="Cerrar vista previa del video unido"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#171C26] text-slate-400 transition-colors hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <video
+                key={activeMergedResult.mergeId}
+                controls
+                preload="metadata"
+                src={activeMergedResult.previewUrl}
+                className="w-full max-h-80 rounded-lg border border-white/[0.06] bg-black"
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {exportError && (
         <div
@@ -184,8 +491,10 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
             clip.startSeconds + Math.min(2, clipDuration / 2)
           );
           const frameUrl = `/api/videos/${videoId}/frame?t=${previewTimestamp.toFixed(1)}&w=480`;
-          const format = getClipFormat(clip.id);
-          const isExporting = exportingId === clip.id;
+          const format = getClipFormat(clip);
+          const isDownloading = downloadingId === clip.id;
+          const isEditorOpen = Boolean(expandedEditorIds[clip.id]);
+          const isPreRendered = Boolean(clip.ready) && format === (clip.renderedFormat || defaultFormat);
 
           return (
             <div
@@ -223,9 +532,9 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                   </div>
                 </button>
 
-                {/* Clip Content & Controls */}
+                {/* Clip Content & Instant Actions */}
                 <div className="flex-1 min-w-0">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <h3 className="font-display text-base font-semibold text-white truncate">
                         {clip.title}
@@ -238,17 +547,54 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                         <span>{clipDuration}s</span>
                         <span aria-hidden="true" className="text-slate-600">·</span>
                         <span className="font-sans text-slate-300">{clip.category}</span>
+                        {clip.ready && clip.fileSizeBytes ? (
+                          <>
+                            <span aria-hidden="true" className="text-slate-600">·</span>
+                            <span className="text-emerald-400">
+                              MP4 listo ({formatBytes(clip.fileSizeBytes)})
+                            </span>
+                          </>
+                        ) : !clip.id.startsWith('manual-') && isRenderingClips ? (
+                          <>
+                            <span aria-hidden="true" className="text-slate-600">·</span>
+                            <span className="font-sans text-blue-400">Generando MP4...</span>
+                          </>
+                        ) : null}
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onPlayClip(clip)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#171C26] px-3 text-xs font-medium text-white transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
-                    >
-                      <Play className="h-3 w-3" />
-                      <span>Previsualizar</span>
-                    </button>
+                    {/* Primary One-Click Download + Play */}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onPlayClip(clip)}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#171C26] px-3 text-xs font-medium text-white transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
+                      >
+                        <Play className="h-3 w-3" />
+                        <span>Ver</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadClip(clip)}
+                        disabled={isDownloading}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+                      >
+                        {isDownloading ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Preparando...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3.5 w-3.5" />
+                            <span>
+                              {isPreRendered ? 'Descargar MP4' : `Descargar ${format === 'vertical' ? '9:16' : '16:9'}`}
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {clip.hookLine && (
@@ -263,126 +609,122 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                     </p>
                   )}
 
-                  {/* Precision Trimmer & Export Bar */}
-                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3.5">
-                    {/* Start / End Nudges */}
-                    <div className="flex flex-wrap items-center gap-4 text-xs">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-slate-400">Inicio</span>
-                        <button
-                          type="button"
-                          onClick={() => adjustTime(clip, 'start', -1)}
-                          aria-label="Restar 1 segundo al inicio"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
-                        >
-                          <Minus className="h-3 w-3" />
-                        </button>
-                        <span className="w-12 text-center font-mono text-slate-200">
-                          {formatTimecode(clip.startSeconds)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => adjustTime(clip, 'start', 1)}
-                          aria-label="Sumar 1 segundo al inicio"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
-                        >
-                          <Plus className="h-3 w-3" />
-                        </button>
+                  {/* Subtle Secondary Row */}
+                  <div className="mt-3 flex flex-wrap items-center gap-4 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCaption(clip)}
+                      className="inline-flex items-center gap-1.5 text-slate-400 hover:text-white transition-colors"
+                    >
+                      {copiedId === clip.id ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          <span className="text-emerald-400">Descripción copiada</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copiar descripción</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedEditorIds((prev) => ({
+                          ...prev,
+                          [clip.id]: !prev[clip.id],
+                        }))
+                      }
+                      className="inline-flex items-center gap-1.5 text-slate-400 hover:text-white transition-colors"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      <span>{isEditorOpen ? 'Ocultar ajustes' : 'Ajustar corte o formato'}</span>
+                    </button>
+                  </div>
+
+                  {/* Optional Trimmer & Format Override */}
+                  {isEditorOpen && (
+                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3.5">
+                      <div className="flex flex-wrap items-center gap-4 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-slate-400">Inicio</span>
+                          <button
+                            type="button"
+                            onClick={() => adjustTime(clip, 'start', -1)}
+                            aria-label="Restar 1 segundo al inicio"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <span className="w-12 text-center font-mono text-slate-200">
+                            {formatTimecode(clip.startSeconds)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => adjustTime(clip, 'start', 1)}
+                            aria-label="Sumar 1 segundo al inicio"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-slate-400">Fin</span>
+                          <button
+                            type="button"
+                            onClick={() => adjustTime(clip, 'end', -1)}
+                            aria-label="Restar 1 segundo al fin"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <span className="w-12 text-center font-mono text-slate-200">
+                            {formatTimecode(clip.endSeconds)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => adjustTime(clip, 'end', 1)}
+                            aria-label="Sumar 1 segundo al fin"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-slate-400">Fin</span>
-                        <button
-                          type="button"
-                          onClick={() => adjustTime(clip, 'end', -1)}
-                          aria-label="Restar 1 segundo al fin"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
-                        >
-                          <Minus className="h-3 w-3" />
-                        </button>
-                        <span className="w-12 text-center font-mono text-slate-200">
-                          {formatTimecode(clip.endSeconds)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => adjustTime(clip, 'end', 1)}
-                          aria-label="Sumar 1 segundo al fin"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
-                        >
-                          <Plus className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Format + Copy + Export */}
-                    <div className="flex flex-wrap items-center gap-2">
                       <div className="flex items-center rounded-md border border-white/10 bg-[#090B0F] p-0.5">
                         <button
                           type="button"
                           onClick={() =>
                             setExportFormats((prev) => ({ ...prev, [clip.id]: 'original' }))
                           }
-                          className={`rounded px-2 py-1 text-xs font-mono transition-colors ${
+                          className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
                             format === 'original'
                               ? 'bg-[#1D2534] text-white'
                               : 'text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          16:9
+                          16:9 Horizontal
                         </button>
                         <button
                           type="button"
                           onClick={() =>
                             setExportFormats((prev) => ({ ...prev, [clip.id]: 'vertical' }))
                           }
-                          className={`rounded px-2 py-1 text-xs font-mono transition-colors ${
+                          className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
                             format === 'vertical'
                               ? 'bg-[#1D2534] text-white'
                               : 'text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          9:16
+                          9:16 Vertical
                         </button>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleCopyCaption(clip)}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#151A24] px-2.5 text-xs font-medium text-slate-300 transition-colors hover:text-white whitespace-nowrap shrink-0"
-                      >
-                        {copiedId === clip.id ? (
-                          <>
-                            <Check className="h-3.5 w-3.5 text-emerald-400" />
-                            <span>Copiado</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3.5 w-3.5" />
-                            <span>Descripción</span>
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleExport(clip)}
-                        disabled={isExporting}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-md bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
-                      >
-                        {isExporting ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            <span>Exportando...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Download className="h-3.5 w-3.5" />
-                            <span>Descargar MP4</span>
-                          </>
-                        )}
-                      </button>
                     </div>
-                  </div>
+                  )}
                 </div>
               </div>
             </div>

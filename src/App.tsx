@@ -7,6 +7,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
+  AnalysisMode,
   AnalyzeRequest,
   AnalyzedClip,
   AnalyzedThumbnail,
@@ -26,7 +27,8 @@ import { ChaptersPanel } from './components/ChaptersPanel';
 
 type WorkspaceTab = 'clips' | 'thumbnails' | 'chapters';
 
-const CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB chunks
+const CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB chunks
+const UPLOAD_CONCURRENCY = 6; // 6 parallel streams for faster uploads
 const MAX_DURATION_SECONDS = 3005; // 50 min + small rounding margin
 
 const DEFAULT_OPTIONS: AnalyzeRequest = {
@@ -38,11 +40,11 @@ const DEFAULT_OPTIONS: AnalyzeRequest = {
 };
 
 const STAGE_ORDER: Array<{ key: JobStage; label: string }> = [
-  { key: 'uploading', label: 'Subiendo archivo' },
+  { key: 'uploading', label: 'Subiendo video' },
   { key: 'preparing', label: 'Preparando metraje' },
-  { key: 'uploading_gemini', label: 'Enviando a análisis' },
   { key: 'processing_gemini', label: 'Procesando audio e imagen' },
-  { key: 'analyzing', label: 'Detectando clips y portadas' },
+  { key: 'analyzing', label: 'Eligiendo momentos' },
+  { key: 'rendering_clips', label: 'Generando clips MP4' },
 ];
 
 export default function App() {
@@ -71,7 +73,6 @@ export default function App() {
   const workspaceSectionRef = useRef<HTMLDivElement | null>(null);
   const resultsSectionRef = useRef<HTMLDivElement | null>(null);
 
-  // Clean up object URL on replacement/unmount
   useEffect(() => {
     return () => {
       if (localVideoUrl) {
@@ -80,14 +81,16 @@ export default function App() {
     };
   }, [localVideoUrl]);
 
-  // Poll backend status while job is running
+  // Poll backend status while automatic pipeline is running
   useEffect(() => {
     if (!videoMeta) return;
-    const isRunning =
-      videoMeta.stage === 'preparing' ||
-      videoMeta.stage === 'uploading_gemini' ||
-      videoMeta.stage === 'processing_gemini' ||
-      videoMeta.stage === 'analyzing';
+    const isRunning = [
+      'preparing',
+      'uploading_gemini',
+      'processing_gemini',
+      'analyzing',
+      'rendering_clips',
+    ].includes(videoMeta.stage);
 
     if (!isRunning) return;
 
@@ -98,27 +101,43 @@ export default function App() {
         const latest = (await res.json()) as VideoMetadata;
         setVideoMeta(latest);
 
+        if (latest.analysis) {
+          setClips((prev) => {
+            const manual = prev.filter((c) => c.id.startsWith('manual-'));
+            return [...manual, ...latest.analysis!.clips];
+          });
+          setThumbnails((prev) => {
+            const manual = prev.filter((t) => t.id.startsWith('manual-thumb-'));
+            return [...manual, ...latest.analysis!.thumbnails];
+          });
+        }
+
         if (latest.stage === 'completed' && latest.analysis) {
-          setClips(latest.analysis.clips);
-          setThumbnails(latest.analysis.thumbnails);
-          if (latest.analysis.clips.length > 0) {
+          if (latest.analysis.clips.length > 0 && !activeClip) {
             setActiveClip(latest.analysis.clips[0]);
-            setActiveTab('clips');
-          } else if (latest.analysis.thumbnails.length > 0) {
+          } else if (
+            latest.analysis.clips.length === 0 &&
+            latest.analysis.thumbnails.length > 0
+          ) {
             setActiveTab('thumbnails');
           }
         }
       } catch {
-        // Ignore transient network hiccup while polling
+        // Ignore transient polling blip
       }
-    }, 1500);
+    }, 500);
 
     return () => window.clearInterval(timer);
-  }, [videoMeta]);
+  }, [videoMeta, activeClip]);
 
   const startAnalysis = useCallback(
     async (videoId: string, options: AnalyzeRequest) => {
       setGlobalError(null);
+      if (options.mode === 'thumbnails') {
+        setActiveTab('thumbnails');
+      } else {
+        setActiveTab('clips');
+      }
       const res = await fetch(`/api/videos/${videoId}/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -126,7 +145,7 @@ export default function App() {
       });
       const data = (await res.json()) as VideoMetadata & { error?: string };
       if (!res.ok) {
-        throw new Error(data.error || 'No se pudo iniciar el análisis.');
+        throw new Error(data.error || 'No se pudo iniciar el procesamiento.');
       }
       setVideoMeta(data);
     },
@@ -138,8 +157,13 @@ export default function App() {
     setAnalysisOptions(options);
     setShowReanalyzeDrawer(false);
 
-    if (!file.type.startsWith('video/') && !/\.(mp4|mov|webm|mkv|m4v|avi)$/i.test(file.name)) {
-      setGlobalError('Por favor selecciona un archivo de video válido (MP4, MOV, WebM o MKV).');
+    if (
+      !file.type.startsWith('video/') &&
+      !/\.(mp4|mov|webm|mkv|m4v|avi)$/i.test(file.name)
+    ) {
+      setGlobalError(
+        'Por favor selecciona un archivo de video válido (MP4, MOV, WebM o MKV).'
+      );
       return;
     }
 
@@ -193,32 +217,71 @@ export default function App() {
         width: localMeta.width,
         height: localMeta.height,
         stage: 'uploading',
-        stageMessage: 'Subiendo video al estudio...',
+        stageMessage: 'Subiendo video en paralelo...',
         createdAt: Date.now(),
       });
 
-      let offset = 0;
-      while (offset < file.size) {
-        const end = Math.min(offset + CHUNK_SIZE_BYTES, file.size);
-        const chunk = file.slice(offset, end);
-
-        const chunkRes = await fetch(`/api/videos/${videoId}/upload/chunk`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: chunk,
+      // Build chunk offset queue & upload 3 chunks concurrently
+      const chunkRanges: Array<{ start: number; end: number }> = [];
+      for (let pos = 0; pos < file.size; pos += CHUNK_SIZE_BYTES) {
+        chunkRanges.push({
+          start: pos,
+          end: Math.min(pos + CHUNK_SIZE_BYTES, file.size),
         });
-
-        if (!chunkRes.ok) {
-          const errJson = (await chunkRes.json().catch(() => ({}))) as {
-            error?: string;
-          };
-          throw new Error(errJson.error || 'Error durante la transferencia del archivo.');
-        }
-
-        offset = end;
-        setUploadedBytes(offset);
-        setUploadPercent(Math.round((offset / Math.max(file.size, 1)) * 100));
       }
+
+      let cursor = 0;
+      let totalTransferred = 0;
+
+      const workers = Array.from(
+        { length: Math.min(UPLOAD_CONCURRENCY, Math.max(1, chunkRanges.length)) },
+        async () => {
+          while (cursor < chunkRanges.length) {
+            const range = chunkRanges[cursor++];
+            const chunk = file.slice(range.start, range.end);
+
+            let chunkOk = false;
+            let lastErrMsg = 'Error durante la transferencia del archivo.';
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                const chunkRes = await fetch(`/api/videos/${videoId}/upload/chunk`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/octet-stream',
+                    'x-chunk-offset': String(range.start),
+                  },
+                  body: chunk,
+                });
+
+                if (chunkRes.ok) {
+                  chunkOk = true;
+                  break;
+                }
+                const errJson = (await chunkRes.json().catch(() => ({}))) as {
+                  error?: string;
+                };
+                lastErrMsg = errJson.error || lastErrMsg;
+              } catch (netErr) {
+                lastErrMsg =
+                  netErr instanceof Error ? netErr.message : lastErrMsg;
+              }
+              await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+            }
+
+            if (!chunkOk) {
+              throw new Error(lastErrMsg);
+            }
+
+            totalTransferred += range.end - range.start;
+            setUploadedBytes(totalTransferred);
+            setUploadPercent(
+              Math.min(100, Math.round((totalTransferred / Math.max(file.size, 1)) * 100))
+            );
+          }
+        }
+      );
+
+      await Promise.all(workers);
 
       const completeRes = await fetch(`/api/videos/${videoId}/upload/complete`, {
         method: 'POST',
@@ -234,7 +297,9 @@ export default function App() {
       await startAnalysis(videoId, options);
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Error inesperado al subir el video.';
+        err instanceof Error
+          ? err.message
+          : 'Error inesperado al subir el video.';
       setGlobalError(msg);
       setVideoMeta((prev) =>
         prev
@@ -328,10 +393,7 @@ export default function App() {
     const newThumb: AnalyzedThumbnail = {
       id: `manual-thumb-${Date.now()}`,
       timestampSeconds,
-      titleHook: 'Momento destacado',
-      visualDescription: `Captura en ${formatTimecode(timestampSeconds)}`,
-      whyItWorks: 'Fotograma capturado manualmente desde la línea de tiempo.',
-      suggestedAccentColor: '#F59E0B',
+      label: `Captura manual (${formatTimecode(timestampSeconds)})`,
     };
     setThumbnails((prev) => [newThumb, ...prev]);
     setActiveTab('thumbnails');
@@ -350,17 +412,26 @@ export default function App() {
 
   const isProcessing =
     videoMeta &&
-    ['uploading', 'preparing', 'uploading_gemini', 'processing_gemini', 'analyzing'].includes(
-      videoMeta.stage
-    );
+    [
+      'uploading',
+      'preparing',
+      'uploading_gemini',
+      'processing_gemini',
+      'analyzing',
+      'rendering_clips',
+    ].includes(videoMeta.stage);
 
-  const currentStageIndex = videoMeta
-    ? STAGE_ORDER.findIndex((s) => s.key === videoMeta.stage)
+  const normalizedStageForBar =
+    videoMeta?.stage === 'uploading_gemini'
+      ? 'preparing'
+      : videoMeta?.stage;
+
+  const currentStageIndex = normalizedStageForBar
+    ? STAGE_ORDER.findIndex((s) => s.key === normalizedStageForBar)
     : -1;
 
   return (
     <div className="min-h-screen bg-[#090B0F] text-slate-100 flex flex-col">
-      {/* Hidden global file input for Top Bar action */}
       <input
         ref={headerFileInputRef}
         type="file"
@@ -373,10 +444,9 @@ export default function App() {
         }}
       />
 
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Top Bar Contract (3 zones) */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#090B0F]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
-          {/* Zone 1: Brand Wordmark */}
           <a
             href="#estudio"
             onClick={(e) => {
@@ -388,7 +458,6 @@ export default function App() {
             Metraje
           </a>
 
-          {/* Zone 2: 4 Single-line Nav Links */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
             <button
               type="button"
@@ -409,7 +478,7 @@ export default function App() {
               onClick={() => handleNavClick('thumbnails')}
               className="hover:text-white transition-colors whitespace-nowrap shrink-0"
             >
-              Miniaturas
+              Capturas
             </button>
             <button
               type="button"
@@ -420,7 +489,6 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
           <div className="flex items-center shrink-0">
             <button
               type="button"
@@ -445,7 +513,8 @@ export default function App() {
           <VideoUploadZone
             onFileSelected={handleFileSelected}
             errorMessage={globalError}
-            initialOptions={analysisOptions}
+            initialFormat={analysisOptions.clipFormat}
+            initialMode={analysisOptions.mode}
           />
         ) : (
           <div className="mx-auto max-w-7xl px-6 py-8 space-y-8">
@@ -474,7 +543,7 @@ export default function App() {
                   className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/10 bg-[#11151D] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#181E29] disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
                   <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>Reanalizar con otro enfoque</span>
+                  <span>Regenerar con otro enfoque</span>
                 </button>
               </div>
             </div>
@@ -483,9 +552,9 @@ export default function App() {
             {showReanalyzeDrawer && (
               <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-5">
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-12 md:items-end">
-                  <div className="md:col-span-5">
+                  <div className="md:col-span-4">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                      Nuevo enfoque de búsqueda
+                      Enfoque de búsqueda
                     </label>
                     <input
                       type="text"
@@ -496,49 +565,72 @@ export default function App() {
                           focusPrompt: e.target.value,
                         }))
                       }
-                      placeholder="Ej. Encuentra momentos técnicos o historias personales..."
+                      placeholder="Ej. Momentos graciosos, explicaciones clave..."
                       className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
                   <div className="md:col-span-2">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                      Clips
+                      Qué generar
                     </label>
                     <select
-                      value={analysisOptions.clipCount}
+                      value={analysisOptions.mode}
                       onChange={(e) =>
                         setAnalysisOptions((prev) => ({
                           ...prev,
-                          clipCount: Number(e.target.value),
+                          mode: e.target.value as AnalysisMode,
                         }))
                       }
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white font-mono focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="both">Ambas</option>
+                      <option value="clips">Solo Clips</option>
+                      <option value="thumbnails">Solo Miniaturas</option>
+                    </select>
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                      Formato
+                    </label>
+                    <select
+                      value={analysisOptions.clipFormat}
+                      onChange={(e) =>
+                        setAnalysisOptions((prev) => ({
+                          ...prev,
+                          clipFormat: e.target.value as 'original' | 'vertical',
+                        }))
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="original">16:9</option>
+                      <option value="vertical">9:16</option>
+                    </select>
+                  </div>
+                  <div className="md:col-span-1">
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                      Cant.
+                    </label>
+                    <select
+                      value={
+                        analysisOptions.mode === 'thumbnails'
+                          ? analysisOptions.thumbnailCount
+                          : analysisOptions.clipCount
+                      }
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setAnalysisOptions((prev) =>
+                          prev.mode === 'thumbnails'
+                            ? { ...prev, thumbnailCount: val }
+                            : { ...prev, clipCount: val, thumbnailCount: val }
+                        );
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono focus:border-blue-500 focus:outline-none"
                     >
                       <option value={4}>4</option>
                       <option value={6}>6</option>
                       <option value={8}>8</option>
                       <option value={10}>10</option>
                       <option value={12}>12</option>
-                    </select>
-                  </div>
-                  <div className="md:col-span-2">
-                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                      Miniaturas
-                    </label>
-                    <select
-                      value={analysisOptions.thumbnailCount}
-                      onChange={(e) =>
-                        setAnalysisOptions((prev) => ({
-                          ...prev,
-                          thumbnailCount: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white font-mono focus:border-blue-500 focus:outline-none"
-                    >
-                      <option value={4}>4</option>
-                      <option value={6}>6</option>
-                      <option value={8}>8</option>
-                      <option value={10}>10</option>
                     </select>
                   </div>
                   <div className="md:col-span-3 flex gap-2">
@@ -551,14 +643,14 @@ export default function App() {
                       className="flex-1 inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      <span>Ejecutar análisis</span>
+                      <span>Regenerar ahora</span>
                     </button>
                   </div>
                 </div>
               </div>
             )}
 
-            {/* Live Pipeline Status Banner (when uploading or analyzing) */}
+            {/* Automatic Pipeline Status Banner */}
             {isProcessing && (
               <div className="rounded-xl border border-blue-500/30 bg-[#11151D] p-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
@@ -571,7 +663,9 @@ export default function App() {
                       <div className="mt-0.5 text-xs text-slate-400">
                         {videoMeta.stage === 'uploading'
                           ? `${formatBytes(uploadedBytes)} de ${formatBytes(videoMeta.sizeBytes)} (${uploadPercent}%)`
-                          : 'Puedes reproducir el video y capturar fotogramas mientras analizamos todo el metraje.'}
+                          : videoMeta.stage === 'rendering_clips'
+                          ? 'Los clips y capturas del video ya empiezan a aparecer abajo listos para descargar.'
+                          : 'Todo es automático. En cuanto esté listo podrás descargar cada clip y captura.'}
                       </div>
                     </div>
                   </div>
@@ -614,6 +708,25 @@ export default function App() {
               </div>
             )}
 
+            {/* Ready Banner */}
+            {videoMeta.stage === 'completed' && (
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-5 py-3.5">
+                <div className="flex items-center gap-2.5 text-sm text-emerald-200">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <span>
+                    {clips.length > 0 && thumbnails.length > 0
+                      ? `Listo: generamos automáticamente ${clips.length} clips MP4 y ${thumbnails.length} miniaturas listas para descargar o unir en collage.`
+                      : clips.length > 0
+                      ? `Listo: generamos automáticamente ${clips.length} clips listos para descargar o unir en 1 MP4.`
+                      : `Listo: extrajimos ${thumbnails.length} miniaturas listas para descargar o unir en collage PNG o JPG.`}
+                  </span>
+                </div>
+                <span className="text-xs text-slate-400">
+                  Clips MP4 · Collages PNG o JPG
+                </span>
+              </div>
+            )}
+
             {/* Error State */}
             {(videoMeta.stage === 'error' || globalError) && (
               <div
@@ -630,27 +743,13 @@ export default function App() {
                     onClick={() => startAnalysis(videoMeta.videoId, analysisOptions)}
                     className="rounded-lg border border-red-400/30 bg-red-500/20 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-red-500/30 whitespace-nowrap shrink-0"
                   >
-                    Reintentar análisis
+                    Reintentar
                   </button>
                 )}
               </div>
             )}
 
-            {/* Studio Video Player */}
-            <StudioPlayer
-              videoUrl={localVideoUrl}
-              videoId={videoMeta.videoId}
-              durationSeconds={videoMeta.durationSeconds}
-              clips={clips}
-              thumbnails={thumbnails}
-              activeClip={activeClip}
-              seekRequest={seekRequest}
-              onSelectClip={handlePlayClip}
-              onCaptureThumbnailAt={handleCaptureThumbnailAt}
-              onCreateManualClip={handleCreateManualClip}
-            />
-
-            {/* Results Tabs */}
+            {/* Results Tabs FIRST when clips/thumbnails exist, or right below player */}
             <div ref={resultsSectionRef} className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-3">
                 <div className="flex items-center gap-1 rounded-lg bg-[#11151D] p-1 border border-white/[0.06]">
@@ -663,7 +762,7 @@ export default function App() {
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Clips ({clips.length})
+                    Clips MP4 ({clips.length})
                   </button>
                   <button
                     type="button"
@@ -674,7 +773,7 @@ export default function App() {
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Miniaturas ({thumbnails.length})
+                    Capturas ({thumbnails.length})
                   </button>
                   <button
                     type="button"
@@ -690,8 +789,8 @@ export default function App() {
                 </div>
 
                 {videoMeta.stage === 'completed' && (
-                  <span className="text-xs text-slate-400">
-                    Análisis completado sobre {formatTimecode(videoMeta.durationSeconds)} de video
+                  <span className="font-mono text-xs text-slate-400">
+                    {formatTimecode(videoMeta.durationSeconds)} analizados
                   </span>
                 )}
               </div>
@@ -703,6 +802,7 @@ export default function App() {
                   clips={clips}
                   activeClipId={activeClip?.id || null}
                   defaultFormat={analysisOptions.clipFormat}
+                  isRenderingClips={videoMeta.stage === 'rendering_clips'}
                   onPlayClip={handlePlayClip}
                   onUpdateClipRange={handleUpdateClipRange}
                 />
@@ -713,6 +813,9 @@ export default function App() {
                   videoId={videoMeta.videoId}
                   durationSeconds={videoMeta.durationSeconds}
                   thumbnails={thumbnails}
+                  defaultAspect={
+                    analysisOptions.clipFormat === 'vertical' ? '9:16' : '16:9'
+                  }
                   onSeekTo={handleSeekTo}
                   onUpdateThumbnailTimestamp={handleUpdateThumbnailTimestamp}
                 />
@@ -730,13 +833,26 @@ export default function App() {
                 />
               )}
             </div>
+
+            {/* Studio Video Player */}
+            <StudioPlayer
+              videoUrl={localVideoUrl}
+              videoId={videoMeta.videoId}
+              durationSeconds={videoMeta.durationSeconds}
+              clips={clips}
+              thumbnails={thumbnails}
+              activeClip={activeClip}
+              seekRequest={seekRequest}
+              onSelectClip={handlePlayClip}
+              onCaptureThumbnailAt={handleCaptureThumbnailAt}
+              onCreateManualClip={handleCreateManualClip}
+            />
           </div>
         )}
       </main>
 
-      {/* Quiet Studio Footer */}
       <footer className="border-t border-white/[0.06] py-6 text-center text-xs text-slate-500">
-        Metraje · Extracción de clips MP4 y miniaturas hasta 50 minutos
+        Metraje · Clips MP4 y capturas automáticas hasta 50 minutos
       </footer>
     </div>
   );

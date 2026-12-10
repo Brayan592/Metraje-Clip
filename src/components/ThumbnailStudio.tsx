@@ -5,98 +5,111 @@ import {
   ChevronLeft,
   ChevronRight,
   Play,
+  SlidersHorizontal,
+  LayoutGrid,
+  Loader2,
+  X,
 } from 'lucide-react';
 import type { AnalyzedThumbnail } from '../types/studio';
-import { formatTimecode } from '../utils/format';
+import { formatBytes, formatTimecode } from '../utils/format';
 
 type AspectPreset = '16:9' | '9:16' | '1:1';
-type TextLayout = 'clean' | 'bottom' | 'left' | 'top';
+type CollageFormat = 'jpg' | 'png';
 
 interface ThumbnailStudioProps {
   videoId: string;
   durationSeconds: number;
   thumbnails: AnalyzedThumbnail[];
+  defaultAspect?: AspectPreset;
   onSeekTo: (seconds: number) => void;
   onUpdateThumbnailTimestamp: (thumbId: string, newTimestamp: number) => void;
 }
 
-const ASPECT_DIMENSIONS: Record<AspectPreset, { width: number; height: number; label: string }> = {
-  '16:9': { width: 1280, height: 720, label: 'YouTube 16:9' },
+const ASPECT_DIMENSIONS: Record<
+  AspectPreset,
+  { width: number; height: number; label: string }
+> = {
+  '16:9': { width: 1280, height: 720, label: 'Horizontal 16:9' },
   '9:16': { width: 1080, height: 1920, label: 'Vertical 9:16' },
   '1:1': { width: 1080, height: 1080, label: 'Cuadrado 1:1' },
 };
 
-const ACCENT_SWATCHES = ['#FFFFFF', '#F59E0B', '#3B82F6', '#EF4444', '#10B981'];
+function drawCleanFrameToCanvas(
+  canvas: HTMLCanvasElement,
+  frameImg: HTMLImageElement | null,
+  aspect: AspectPreset
+) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
 
-function wrapCanvasText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number
-): string[] {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [];
-  const lines: string[] = [];
-  let current = words[0];
+  const dims = ASPECT_DIMENSIONS[aspect];
+  canvas.width = dims.width;
+  canvas.height = dims.height;
 
-  for (let i = 1; i < words.length; i++) {
-    const candidate = `${current} ${words[i]}`;
-    if (ctx.measureText(candidate).width <= maxWidth) {
-      current = candidate;
+  ctx.fillStyle = '#090B0F';
+  ctx.fillRect(0, 0, dims.width, dims.height);
+
+  if (frameImg && frameImg.naturalWidth > 0) {
+    const imgRatio = frameImg.naturalWidth / frameImg.naturalHeight;
+    const canvasRatio = dims.width / dims.height;
+    let drawW = dims.width;
+    let drawH = dims.height;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    if (imgRatio > canvasRatio) {
+      drawH = dims.height;
+      drawW = drawH * imgRatio;
+      offsetX = (dims.width - drawW) / 2;
     } else {
-      lines.push(current);
-      current = words[i];
+      drawW = dims.width;
+      drawH = drawW / imgRatio;
+      offsetY = (dims.height - drawH) / 2;
     }
+
+    ctx.drawImage(frameImg, offsetX, offsetY, drawW, drawH);
   }
-  lines.push(current);
-  return lines.slice(0, 4);
 }
 
 export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   videoId,
   durationSeconds,
   thumbnails,
+  defaultAspect = '16:9',
   onSeekTo,
   onUpdateThumbnailTimestamp,
 }) => {
-  const [selectedId, setSelectedId] = useState<string | null>(
-    thumbnails[0]?.id || null
-  );
-  const [aspect, setAspect] = useState<AspectPreset>('16:9');
-  const [layout, setLayout] = useState<TextLayout>('bottom');
-  const [headline, setHeadline] = useState<string>(thumbnails[0]?.titleHook || '');
-  const [accentColor, setAccentColor] = useState<string>(
-    thumbnails[0]?.suggestedAccentColor || '#F59E0B'
-  );
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [aspect, setAspect] = useState<AspectPreset>(defaultAspect);
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
   const [loadedFrameImg, setLoadedFrameImg] = useState<HTMLImageElement | null>(null);
   const [isLoadingFrame, setIsLoadingFrame] = useState(false);
 
+  const [collageAspect, setCollageAspect] = useState<AspectPreset>(defaultAspect);
+  const [collageFormat, setCollageFormat] = useState<CollageFormat>('jpg');
+  const [isCreatingCollage, setIsCreatingCollage] = useState(false);
+  const [collageError, setCollageError] = useState<string | null>(null);
+  const [collageResult, setCollageResult] = useState<{
+    collageId: string;
+    thumbCount: number;
+    aspect: AspectPreset;
+    previewUrl: string;
+    jpg: { filename: string; sizeBytes: number; downloadUrl: string };
+    png: { filename: string; sizeBytes: number; downloadUrl: string };
+    signature: string;
+  } | null>(null);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    if (thumbnails.length === 0) {
-      setSelectedId(null);
-      return;
-    }
-    const exists = thumbnails.some((t) => t.id === selectedId);
-    if (!exists) {
-      const first = thumbnails[0];
-      setSelectedId(first.id);
-      setHeadline(first.titleHook);
-      setAccentColor(first.suggestedAccentColor || '#F59E0B');
-    }
-  }, [thumbnails, selectedId]);
+    setCollageAspect(defaultAspect);
+    setCollageResult(null);
+  }, [defaultAspect, videoId]);
 
-  const activeThumb =
-    thumbnails.find((t) => t.id === selectedId) || thumbnails[0] || null;
+  const activeThumb = editingId
+    ? thumbnails.find((t) => t.id === editingId) || null
+    : null;
 
-  const handleSelectThumb = (thumb: AnalyzedThumbnail) => {
-    setSelectedId(thumb.id);
-    setHeadline(thumb.titleHook);
-    setAccentColor(thumb.suggestedAccentColor || '#F59E0B');
-  };
-
-  // Load high-res frame image whenever active timestamp changes
   useEffect(() => {
     if (!activeThumb) return;
     let cancelled = false;
@@ -123,157 +136,115 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     };
   }, [videoId, activeThumb?.id, activeThumb?.timestampSeconds]);
 
-  // Render composited thumbnail onto high-res canvas
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const dims = ASPECT_DIMENSIONS[aspect];
-    canvas.width = dims.width;
-    canvas.height = dims.height;
-
-    ctx.fillStyle = '#0B0E14';
-    ctx.fillRect(0, 0, dims.width, dims.height);
-
-    if (loadedFrameImg && loadedFrameImg.naturalWidth > 0) {
-      // Object-fit cover calculation
-      const imgRatio = loadedFrameImg.naturalWidth / loadedFrameImg.naturalHeight;
-      const canvasRatio = dims.width / dims.height;
-      let drawW = dims.width;
-      let drawH = dims.height;
-      let offsetX = 0;
-      let offsetY = 0;
-
-      if (imgRatio > canvasRatio) {
-        drawH = dims.height;
-        drawW = drawH * imgRatio;
-        offsetX = (dims.width - drawW) / 2;
-      } else {
-        drawW = dims.width;
-        drawH = drawW / imgRatio;
-        offsetY = (dims.height - drawH) / 2;
-      }
-      ctx.drawImage(loadedFrameImg, offsetX, offsetY, drawW, drawH);
-    }
-
-    const cleanHeadline = headline.trim();
-    if (layout === 'clean' || !cleanHeadline) return;
-
-    const baseFontSize =
-      aspect === '9:16' ? 88 : aspect === '1:1' ? 76 : 74;
-
-    ctx.font = `700 ${baseFontSize}px Outfit, "Plus Jakarta Sans", sans-serif`;
-    ctx.textBaseline = 'top';
-
-    if (layout === 'bottom') {
-      const grad = ctx.createLinearGradient(0, dims.height * 0.42, 0, dims.height);
-      grad.addColorStop(0, 'rgba(0,0,0,0)');
-      grad.addColorStop(0.55, 'rgba(0,0,0,0.55)');
-      grad.addColorStop(1, 'rgba(0,0,0,0.9)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, dims.height * 0.42, dims.width, dims.height * 0.58);
-
-      const padX = Math.round(dims.width * 0.06);
-      const maxTextW = dims.width - padX * 2;
-      const lines = wrapCanvasText(ctx, cleanHeadline, maxTextW);
-      const lineHeight = Math.round(baseFontSize * 1.12);
-      const totalH = lines.length * lineHeight;
-      const startY = dims.height - Math.round(dims.height * 0.075) - totalH;
-
-      // Subtle accent rule above text
-      ctx.fillStyle = accentColor;
-      ctx.fillRect(padX, startY - 22, 84, 7);
-
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
-      ctx.shadowBlur = 18;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = '#FFFFFF';
-      lines.forEach((line, i) => {
-        ctx.fillText(line, padX, startY + i * lineHeight);
-      });
-    } else if (layout === 'left') {
-      const grad = ctx.createLinearGradient(0, 0, dims.width * 0.78, 0);
-      grad.addColorStop(0, 'rgba(0,0,0,0.88)');
-      grad.addColorStop(0.55, 'rgba(0,0,0,0.5)');
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, dims.width * 0.78, dims.height);
-
-      const padX = Math.round(dims.width * 0.06);
-      const maxTextW = Math.round(dims.width * 0.54);
-      const lines = wrapCanvasText(ctx, cleanHeadline, maxTextW);
-      const lineHeight = Math.round(baseFontSize * 1.12);
-      const totalH = lines.length * lineHeight;
-      const startY = Math.round((dims.height - totalH) / 2);
-
-      ctx.fillStyle = accentColor;
-      ctx.fillRect(padX, startY - 26, 92, 8);
-
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
-      ctx.shadowBlur = 18;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = '#FFFFFF';
-      lines.forEach((line, i) => {
-        ctx.fillText(line, padX, startY + i * lineHeight);
-      });
-    } else if (layout === 'top') {
-      const grad = ctx.createLinearGradient(0, 0, 0, dims.height * 0.55);
-      grad.addColorStop(0, 'rgba(0,0,0,0.88)');
-      grad.addColorStop(0.6, 'rgba(0,0,0,0.45)');
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, dims.width, dims.height * 0.55);
-
-      const maxTextW = dims.width - Math.round(dims.width * 0.12);
-      const lines = wrapCanvasText(ctx, cleanHeadline, maxTextW);
-      const lineHeight = Math.round(baseFontSize * 1.12);
-      const startY = Math.round(dims.height * 0.075);
-
-      ctx.textAlign = 'center';
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
-      ctx.shadowBlur = 18;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = '#FFFFFF';
-      lines.forEach((line, i) => {
-        ctx.fillText(line, dims.width / 2, startY + i * lineHeight);
-      });
-      ctx.textAlign = 'left';
-
-      ctx.shadowColor = 'transparent';
-      ctx.fillStyle = accentColor;
-      ctx.fillRect(
-        dims.width / 2 - 48,
-        startY + lines.length * lineHeight + 14,
-        96,
-        7
-      );
-    }
-  }, [aspect, layout, headline, accentColor, loadedFrameImg]);
-
-  const handleDownload = (format: 'png' | 'jpeg') => {
-    const canvas = canvasRef.current;
     if (!canvas || !activeThumb) return;
-    const mime = format === 'png' ? 'image/png' : 'image/jpeg';
-    const dataUrl = canvas.toDataURL(mime, 0.94);
-    const a = document.createElement('a');
-    a.href = dataUrl;
+    drawCleanFrameToCanvas(canvas, loadedFrameImg, aspect);
+  }, [activeThumb, aspect, loadedFrameImg]);
+
+  const currentCollageSignature = `${collageAspect}:${thumbnails
+    .map((t) => `${t.id}@${t.timestampSeconds}`)
+    .join('|')}`;
+
+  const activeCollageResult =
+    collageResult && collageResult.signature === currentCollageSignature
+      ? collageResult
+      : null;
+
+  const getFrameMp4DownloadUrl = (
+    thumb: AnalyzedThumbnail,
+    targetAspect: AspectPreset
+  ) => {
     const safeTitle =
-      (headline || activeThumb.titleHook || 'miniatura')
+      (thumb.label || 'captura')
         .replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, '_')
-        .slice(0, 40) || 'miniatura';
-    a.download = `${safeTitle}_${aspect.replace(':', 'x')}.${format === 'png' ? 'png' : 'jpg'}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+        .slice(0, 40) || 'captura';
+    const params = new URLSearchParams({
+      t: thumb.timestampSeconds.toFixed(1),
+      aspect: targetAspect,
+      name: `${safeTitle}_${formatTimecode(thumb.timestampSeconds).replace(/:/g, '-')}`,
+    });
+    return `/api/videos/${videoId}/frame-mp4?${params.toString()}`;
+  };
+
+  const handleCreateCollage = async () => {
+    if (thumbnails.length < 2 || isCreatingCollage) return;
+    setIsCreatingCollage(true);
+    setCollageError(null);
+
+    try {
+      const response = await fetch(`/api/videos/${videoId}/thumbnails/collage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          thumbnails: thumbnails.map((t) => ({
+            id: t.id,
+            timestampSeconds: t.timestampSeconds,
+            label: t.label,
+          })),
+          aspect: collageAspect,
+        }),
+      });
+
+      const data = (await response.json().catch(() => ({}))) as {
+        collageId?: string;
+        thumbCount?: number;
+        aspect?: AspectPreset;
+        previewUrl?: string;
+        jpg?: { filename: string; sizeBytes: number; downloadUrl: string };
+        png?: { filename: string; sizeBytes: number; downloadUrl: string };
+        error?: string;
+      };
+
+      if (
+        !response.ok ||
+        !data.collageId ||
+        !data.previewUrl ||
+        !data.jpg?.downloadUrl ||
+        !data.png?.downloadUrl
+      ) {
+        throw new Error(
+          data.error || 'No se pudo generar el collage de miniaturas.'
+        );
+      }
+
+      const result = {
+        collageId: data.collageId,
+        thumbCount: data.thumbCount || thumbnails.length,
+        aspect: data.aspect || collageAspect,
+        previewUrl: data.previewUrl,
+        jpg: data.jpg,
+        png: data.png,
+        signature: currentCollageSignature,
+      };
+      setCollageResult(result);
+
+      const chosen = result[collageFormat];
+      const a = document.createElement('a');
+      a.href = chosen.downloadUrl;
+      a.download = chosen.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      setCollageError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo crear el collage de miniaturas.'
+      );
+    } finally {
+      setIsCreatingCollage(false);
+    }
   };
 
   const nudgeTimestamp = (delta: number) => {
     if (!activeThumb) return;
     const next = Math.max(
       0,
-      Math.min(durationSeconds, Number((activeThumb.timestampSeconds + delta).toFixed(1)))
+      Math.min(
+        durationSeconds,
+        Number((activeThumb.timestampSeconds + delta).toFixed(1))
+      )
     );
     onUpdateThumbnailTimestamp(activeThumb.id, next);
   };
@@ -283,26 +254,172 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-10 text-center">
         <ImageIcon className="mx-auto h-8 w-8 text-slate-500" />
         <h3 className="mt-3 font-display text-base font-semibold text-white">
-          Aún no hay miniaturas sugeridas
+          Aún no hay capturas del video
         </h3>
         <p className="mt-1.5 mx-auto max-w-md text-sm text-slate-400">
-          Ejecuta el análisis o usa el botón «Capturar miniatura» en el reproductor para extraer fotogramas en alta resolución.
+          Si elegiste solo clips, puedes capturar cualquier instante desde el reproductor o regenerar activando las miniaturas.
         </p>
       </div>
     );
   }
 
   return (
-    <div className="space-y-8">
-      {/* Live Canvas Composer */}
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <span className="text-xs text-slate-400">
+          Capturas HD limpias sacadas del video. Descarga cada captura en MP4 o únelas en un collage en PNG o JPG.
+        </span>
+        <span className="text-xs font-mono tabular-nums text-slate-400">
+          {thumbnails.length} {thumbnails.length === 1 ? 'miniatura' : 'miniaturas'}
+        </span>
+      </div>
+
+      {/* Collage PNG / JPG Builder Panel */}
+      {thumbnails.length >= 2 && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-4 sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              <h3 className="font-display text-sm font-semibold text-white">
+                Unir miniaturas en un collage
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400 font-mono tabular-nums">
+                {Math.min(thumbnails.length, 12)} capturas en cuadrícula · Descarga en PNG o JPG
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#090B0F] p-0.5">
+                {(['16:9', '9:16', '1:1'] as AspectPreset[]).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setCollageAspect(preset)}
+                    disabled={isCreatingCollage}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
+                      collageAspect === preset
+                        ? 'bg-[#1D2534] text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#090B0F] p-0.5">
+                {(['jpg', 'png'] as CollageFormat[]).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setCollageFormat(fmt)}
+                    disabled={isCreatingCollage}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-mono uppercase transition-colors whitespace-nowrap shrink-0 ${
+                      collageFormat === fmt
+                        ? 'bg-[#1D2534] text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCreateCollage}
+                disabled={isCreatingCollage}
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {isCreatingCollage ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Creando collage...</span>
+                  </>
+                ) : (
+                  <>
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    <span>Crear collage ({collageFormat.toUpperCase()})</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {activeCollageResult && (
+            <div className="mt-4 border-t border-white/[0.06] pt-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-slate-300 font-mono tabular-nums">
+                  <span className="font-sans font-medium text-emerald-400">
+                    Collage listo
+                  </span>{' '}
+                  · {activeCollageResult.thumbCount} miniaturas ·{' '}
+                  {activeCollageResult.aspect}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <a
+                    href={activeCollageResult.jpg.downloadUrl}
+                    download={activeCollageResult.jpg.filename}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      collageFormat === 'jpg'
+                        ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                        : 'border border-white/10 bg-[#171C26] text-slate-200 hover:bg-[#1E2533]'
+                    }`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Descargar JPG ({formatBytes(activeCollageResult.jpg.sizeBytes)})</span>
+                  </a>
+                  <a
+                    href={activeCollageResult.png.downloadUrl}
+                    download={activeCollageResult.png.filename}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      collageFormat === 'png'
+                        ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                        : 'border border-white/10 bg-[#171C26] text-slate-200 hover:bg-[#1E2533]'
+                    }`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Descargar PNG ({formatBytes(activeCollageResult.png.sizeBytes)})</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setCollageResult(null)}
+                    aria-label="Cerrar vista previa del collage"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#171C26] text-slate-400 transition-colors hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <img
+                key={activeCollageResult.collageId}
+                src={activeCollageResult.previewUrl}
+                alt="Vista previa del collage de miniaturas"
+                referrerPolicy="no-referrer"
+                className="w-full max-h-96 rounded-lg border border-white/[0.06] bg-[#090B0F] object-contain"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {collageError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200"
+        >
+          {collageError}
+        </div>
+      )}
+
       {activeThumb && (
-        <div className="grid grid-cols-1 gap-6 rounded-xl border border-white/[0.08] bg-[#11151D] p-5 lg:grid-cols-12">
-          {/* Left: Canvas Preview */}
+        <div className="grid grid-cols-1 gap-6 rounded-xl border border-blue-500/40 bg-[#11151D] p-5 lg:grid-cols-12">
           <div className="lg:col-span-7 flex flex-col items-center justify-center rounded-lg bg-[#090B0F] p-4 border border-white/[0.06]">
-            <div className="relative flex max-h-[440px] w-full items-center justify-center overflow-hidden">
+            <div className="relative flex max-h-[420px] w-full items-center justify-center overflow-hidden">
               <canvas
                 ref={canvasRef}
-                className="max-h-[420px] w-auto max-w-full rounded-md object-contain shadow-lg"
+                className="max-h-[400px] w-auto max-w-full rounded-md object-contain shadow-lg"
               />
               {isLoadingFrame && (
                 <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-xs text-slate-200">
@@ -311,10 +428,9 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               )}
             </div>
 
-            {/* Frame Fine-Tune Scrubber */}
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 w-full border-t border-white/[0.06] pt-3">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs text-slate-400 mr-1">Ajustar instante</span>
+                <span className="text-xs text-slate-400 mr-1">Instante</span>
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(-2)}
@@ -325,19 +441,17 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(-0.5)}
-                  aria-label="Retroceder 0.5 segundos"
                   className="inline-flex items-center rounded border border-white/10 bg-[#151A24] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
                   0.5s
                 </button>
-                <span className="px-2 font-mono text-xs text-white">
+                <span className="px-2 font-mono text-xs text-white tabular-nums">
                   {formatTimecode(activeThumb.timestampSeconds)}
                 </span>
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(0.5)}
-                  aria-label="Avanzar 0.5 segundos"
                   className="inline-flex items-center rounded border border-white/10 bg-[#151A24] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
                 >
                   0.5s
@@ -363,24 +477,31 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             </div>
           </div>
 
-          {/* Right: Editorial Controls */}
           <div className="lg:col-span-5 flex flex-col justify-between gap-5">
             <div className="space-y-4">
-              <div>
-                <h3 className="font-display text-base font-semibold text-white">
-                  Editor de miniatura
-                </h3>
-                {activeThumb.whyItWorks && (
-                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                    {activeThumb.whyItWorks}
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-white">
+                    Ajustar captura para MP4
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
+                    <span className="font-sans">{activeThumb.label}</span> ·{' '}
+                    {formatTimecode(activeThumb.timestampSeconds)}
                   </p>
-                )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingId(null)}
+                  aria-label="Cerrar selector"
+                  className="rounded-md p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
 
-              {/* Aspect Ratio */}
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                  Relación de aspecto
+                  Recorte de exportación MP4
                 </label>
                 <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#090B0F] p-1 border border-white/[0.06]">
                   {(Object.keys(ASPECT_DIMENSIONS) as AspectPreset[]).map((key) => (
@@ -399,168 +520,99 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                   ))}
                 </div>
               </div>
-
-              {/* Layout Style */}
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                  Composición tipográfica
-                </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {(
-                    [
-                      { id: 'clean', label: 'Sin texto (Limpia)' },
-                      { id: 'bottom', label: 'Inferior editorial' },
-                      { id: 'left', label: 'Impacto lateral' },
-                      { id: 'top', label: 'Titular superior' },
-                    ] as Array<{ id: TextLayout; label: string }>
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setLayout(item.id)}
-                      className={`rounded-md border px-3 py-2 text-xs font-medium text-left transition-colors ${
-                        layout === item.id
-                          ? 'border-blue-500/60 bg-blue-500/15 text-white'
-                          : 'border-white/10 bg-[#090B0F] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Headline Text */}
-              {layout !== 'clean' && (
-                <>
-                  <div>
-                    <label
-                      htmlFor="thumb-headline"
-                      className="mb-1.5 block text-xs font-medium text-slate-300"
-                    >
-                      Texto de portada (2 a 5 palabras)
-                    </label>
-                    <input
-                      id="thumb-headline"
-                      type="text"
-                      value={headline}
-                      onChange={(e) => setHeadline(e.target.value)}
-                      placeholder="Escribe el gancho de la miniatura..."
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
-
-                  {/* Accent Color */}
-                  <div>
-                    <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                      Color de detalle
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {ACCENT_SWATCHES.map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() => setAccentColor(hex)}
-                          aria-label={`Seleccionar color ${hex}`}
-                          style={{ backgroundColor: hex }}
-                          className={`h-7 w-7 rounded-md border transition-transform ${
-                            accentColor.toUpperCase() === hex
-                              ? 'scale-110 border-white ring-2 ring-blue-500/60'
-                              : 'border-white/20 hover:scale-105'
-                          }`}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
             </div>
 
-            {/* Download Buttons */}
-            <div className="grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-4">
-              <button
-                type="button"
-                onClick={() => handleDownload('png')}
-                className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+            <div className="border-t border-white/[0.06] pt-4">
+              <a
+                href={getFrameMp4DownloadUrl(activeThumb, aspect)}
+                download
+                className="w-full inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>Descargar PNG</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDownload('jpeg')}
-                className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-white/15 bg-[#171C26] px-4 text-xs font-medium text-white transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>Descargar JPG</span>
-              </button>
+                <span>Descargar MP4 ({aspect})</span>
+              </a>
             </div>
           </div>
         </div>
       )}
 
-      {/* Candidates Gallery */}
-      <div>
-        <div className="mb-4 flex items-center justify-between">
-          <h3 className="font-display text-base font-semibold text-white">
-            Fotogramas candidatos ({thumbnails.length})
-          </h3>
-          <span className="text-xs text-slate-400">
-            Selecciona cualquiera para editarlo o descargarlo
-          </span>
-        </div>
+      {/* Clean Video Frame Cards */}
+      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+        {thumbnails.map((thumb) => {
+          const isEditing = editingId === thumb.id;
+          const previewSrc = `/api/videos/${videoId}/frame?t=${thumb.timestampSeconds.toFixed(1)}&w=640`;
+          const mp4Href = getFrameMp4DownloadUrl(thumb, defaultAspect);
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {thumbnails.map((thumb) => {
-            const isSelected = activeThumb?.id === thumb.id;
-            const frameSrc = `/api/videos/${videoId}/frame?t=${thumb.timestampSeconds.toFixed(1)}&w=640`;
+          return (
+            <div
+              key={thumb.id}
+              className={`flex flex-col overflow-hidden rounded-xl border bg-[#11151D] transition-colors ${
+                isEditing ? 'border-blue-500' : 'border-white/[0.08]'
+              }`}
+            >
+              <div className="relative aspect-video w-full overflow-hidden bg-[#090B0F]">
+                {!failedThumbIds[thumb.id] ? (
+                  <img
+                    src={previewSrc}
+                    alt={`${thumb.label} (${formatTimecode(thumb.timestampSeconds)})`}
+                    referrerPolicy="no-referrer"
+                    onError={() =>
+                      setFailedThumbIds((prev) => ({ ...prev, [thumb.id]: true }))
+                    }
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-slate-600">
+                    <ImageIcon className="h-7 w-7" />
+                  </div>
+                )}
+              </div>
 
-            return (
-              <button
-                key={thumb.id}
-                type="button"
-                onClick={() => handleSelectThumb(thumb)}
-                className={`group overflow-hidden rounded-xl border text-left transition-colors bg-[#11151D] ${
-                  isSelected
-                    ? 'border-blue-500 ring-1 ring-blue-500/40'
-                    : 'border-white/[0.08] hover:border-white/20'
-                }`}
-              >
-                <div className="relative aspect-video w-full overflow-hidden bg-[#090B0F]">
-                  {!failedThumbIds[thumb.id] ? (
-                    <img
-                      src={frameSrc}
-                      alt={thumb.visualDescription || thumb.titleHook}
-                      referrerPolicy="no-referrer"
-                      onError={() =>
-                        setFailedThumbIds((prev) => ({ ...prev, [thumb.id]: true }))
-                      }
-                      className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-slate-600">
-                      <ImageIcon className="h-7 w-7" />
-                    </div>
-                  )}
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-3 py-2.5">
-                    <div className="font-display text-sm font-semibold text-white truncate">
-                      {thumb.titleHook}
-                    </div>
-                  </div>
+              <div className="flex flex-1 flex-col justify-between p-4 gap-3.5">
+                <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-slate-400">
+                  <span>{formatTimecode(thumb.timestampSeconds)}</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="font-sans text-slate-200 truncate">
+                    {thumb.label}
+                  </span>
                 </div>
-                <div className="p-3.5">
-                  <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
-                    <span>{formatTimecode(thumb.timestampSeconds)}</span>
-                    <span aria-hidden="true" className="text-slate-600">·</span>
-                    <span className="font-sans text-slate-300 truncate">
-                      {thumb.visualDescription || 'Fotograma capturado'}
-                    </span>
-                  </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={mp4Href}
+                    download
+                    className="flex-1 inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Descargar MP4</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingId(thumb.id);
+                      setAspect(defaultAspect);
+                    }}
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-white/10 bg-[#171C26] px-2.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>Ajustar</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onSeekTo(thumb.timestampSeconds)}
+                    aria-label="Ver en el video"
+                    title="Ver en el video"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#171C26] text-slate-300 transition-colors hover:text-white shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-              </button>
-            );
-          })}
-        </div>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

@@ -3,18 +3,99 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Metraje — Estudio de Clips y Miniaturas con IA</title>
-    <meta name="description" content="Analiza videos de hasta 50 minutos con IA para extraer clips listos para publicar y miniaturas de alta resolución." />
-    <meta property="og:title" content="Metraje — Estudio de Clips y Miniaturas con IA" />
-    <meta property="og:description" content="Analiza videos de hasta 50 minutos con IA para extraer clips listos para publicar y miniaturas de alta resolución." />
+    <title>Metraje — Estudio de Clips y Capturas de Video</title>
+    <meta name="description" content="Analiza videos de hasta 50 minutos para extraer clips MP4 listos para publicar y capturas limpias del video." />
+    <meta property="og:title" content="Metraje — Estudio de Clips y Capturas de Video" />
+    <meta property="og:description" content="Analiza videos de hasta 50 minutos para extraer clips MP4 listos para publicar y capturas limpias del video." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+    <style>
+      html, body { background-color: #090B0F; color: #F1F5F9; margin: 0; }
+    </style>
+    <script>
+      (function () {
+        var retryCount = 0;
+        var maxRetries = 2;
+        function isMounted() {
+          return !document.getElementById('metraje-boot-status');
+        }
+        function showBootError(msg) {
+          if (isMounted()) return;
+          var text = '[Metraje boot] ' + (msg || 'No se pudo cargar la aplicación');
+          try { console.error(text); } catch (_) {}
+          var el = document.getElementById('metraje-boot-status');
+          if (el) {
+            el.style.color = '#FCA5A5';
+            el.style.whiteSpace = 'pre-wrap';
+            el.innerHTML = '';
+            var p = document.createElement('div');
+            p.textContent = text;
+            var btn = document.createElement('button');
+            btn.textContent = 'Recargar página';
+            btn.style.cssText = 'margin-top:16px;padding:8px 16px;border-radius:8px;border:none;background:#2563EB;color:#fff;font-size:13px;cursor:pointer;';
+            btn.onclick = function () { window.location.reload(); };
+            el.appendChild(p);
+            el.appendChild(btn);
+          }
+        }
+        function retryBoot(reason) {
+          if (isMounted()) return;
+          if (retryCount < maxRetries) {
+            retryCount++;
+            setTimeout(function () {
+              if (isMounted()) return;
+              import('/src/main.tsx?t=' + Date.now()).catch(function (err) {
+                retryBoot((err && err.message) || String(err));
+              });
+            }, 1500 * retryCount);
+            return;
+          }
+          showBootError(reason);
+        }
+        window.addEventListener('error', function (e) {
+          if (isMounted()) return;
+          var target = e && e.target;
+          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+            var src = target.src || target.href || '';
+            if (src.indexOf('/src/main.tsx') !== -1) {
+              retryBoot('No se pudo cargar /src/main.tsx');
+            }
+          } else if (e && e.message) {
+            showBootError(e.message);
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function (e) {
+          if (isMounted()) return;
+          var reason = e && e.reason;
+          var msg = (reason && (reason.message || String(reason))) || 'Error inesperado';
+          if (msg.indexOf('dynamically imported module') !== -1) {
+            retryBoot(msg);
+          } else {
+            showBootError(msg);
+          }
+        });
+        setTimeout(function () {
+          if (!isMounted()) {
+            retryBoot('Tiempo de espera agotado al iniciar la interfaz');
+          }
+        }, 6000);
+      })();
+    </script>
   </head>
   <body class="bg-[#090B0F] text-slate-100 antialiased selection:bg-blue-500/30 selection:text-white">
-    <div id="root"></div>
+    <div id="root">
+      <div id="metraje-boot-status" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;background:#090B0F;color:#94A3B8;font-family:system-ui,-apple-system,sans-serif;font-size:14px;">
+        Cargando Metraje...
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

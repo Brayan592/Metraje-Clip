@@ -213,7 +213,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
             return (
               <div
                 key={thumb.id}
-                title={`Miniatura: ${thumb.titleHook} (${formatTimecode(thumb.timestampSeconds)})`}
+                title={`Captura: ${thumb.label} (${formatTimecode(thumb.timestampSeconds)})`}
                 style={{ left: `${leftPct}%` }}
                 className="pointer-events-none absolute -top-1 h-2 w-2 -translate-x-1/2 rotate-45 bg-amber-400"
               />
@@ -280,7 +280,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
               className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#151A24] px-3 text-xs font-medium text-slate-200 transition-colors hover:border-white/20 hover:bg-[#1B2230] whitespace-nowrap shrink-0"
             >
               <Camera className="h-3.5 w-3.5 text-amber-400" />
-              <span>Capturar miniatura</span>
+              <span>Capturar fotograma</span>
             </button>
 
             <div className="flex items-center gap-1 rounded-md border border-white/10 bg-[#151A24] p-0.5">

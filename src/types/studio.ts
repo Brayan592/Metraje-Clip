@@ -8,6 +8,7 @@ export type JobStage =
   | 'uploading_gemini'
   | 'processing_gemini'
   | 'analyzing'
+  | 'rendering_clips'
   | 'completed'
   | 'error';
 
@@ -27,15 +28,15 @@ export interface AnalyzedClip {
   reason: string;
   hookLine: string;
   suggestedCaption: string;
+  ready?: boolean;
+  fileSizeBytes?: number;
+  renderedFormat?: ClipFormat;
 }
 
 export interface AnalyzedThumbnail {
   id: string;
   timestampSeconds: number;
-  titleHook: string;
-  visualDescription: string;
-  whyItWorks: string;
-  suggestedAccentColor: string;
+  label: string;
 }
 
 export interface VideoAnalysisResult {
@@ -56,6 +57,8 @@ export interface VideoMetadata {
   height: number;
   stage: JobStage;
   stageMessage: string;
+  renderedClipsCount?: number;
+  totalClipsToRender?: number;
   error?: string;
   analysis?: VideoAnalysisResult;
   createdAt: number;

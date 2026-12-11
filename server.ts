@@ -30,7 +30,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const WORKSPACE_ROOT = path.join(os.tmpdir(), 'metraje-studio');
 const MAX_DURATION_SECONDS = 3005; // 50 minutes + 5s rounding margin
 const MAX_FILE_SIZE_BYTES = 4.5 * 1024 * 1024 * 1024; // 4.5 GB
-const PROXY_SIZE_THRESHOLD_BYTES = 350 * 1024 * 1024; // 350 MB direct upload threshold
+const PROXY_SIZE_THRESHOLD_BYTES = 12 * 1024 * 1024; // 12 MB threshold for fast 360p proxy
 const CLEANUP_MAX_AGE_MS = 3 * 60 * 60 * 1000; // 3 hours
 
 fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
@@ -145,32 +145,47 @@ async function probeVideo(filePath: string): Promise<{
   durationSeconds: number;
   width: number;
   height: number;
+  hasAudio: boolean;
+  videoCodec: string;
+  audioCodec: string;
 }> {
   const { stdout } = await runProcess(
     'ffprobe',
     [
       '-v',
       'error',
-      '-select_streams',
-      'v:0',
+      '-probesize',
+      '5000000',
+      '-analyzeduration',
+      '2000000',
       '-show_entries',
-      'stream=width,height:format=duration',
+      'stream=codec_type,codec_name,width,height:format=duration',
       '-of',
       'json',
       filePath,
     ],
-    30_000
+    20_000
   );
   const parsed = JSON.parse(stdout) as {
-    streams?: Array<{ width?: number; height?: number }>;
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+    }>;
     format?: { duration?: string };
   };
-  const stream = parsed.streams?.[0];
+  const streams = parsed.streams || [];
+  const videoStream = streams.find((s) => s.codec_type === 'video');
+  const audioStream = streams.find((s) => s.codec_type === 'audio');
   const durationSeconds = Number(parsed.format?.duration || 0);
   return {
     durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
-    width: stream?.width || 1920,
-    height: stream?.height || 1080,
+    width: videoStream?.width || 1920,
+    height: videoStream?.height || 1080,
+    hasAudio: Boolean(audioStream),
+    videoCodec: videoStream?.codec_name || '',
+    audioCodec: audioStream?.codec_name || '',
   };
 }
 
@@ -224,12 +239,20 @@ async function renderClipToFile(
   outputPath: string,
   startSeconds: number,
   endSeconds: number,
-  format: ClipFormat
+  format: ClipFormat,
+  options: { threads?: number; hasAudio?: boolean } = {}
 ): Promise<number> {
   const start = Math.max(0, Number(startSeconds) || 0);
   const end = Math.max(start + 1, Number(endSeconds) || start + 5);
   const duration = Math.min(end - start, 300);
   const tmpPath = `${outputPath}.part.mp4`;
+  const threads = String(options.threads ?? 2);
+
+  let hasAudio = options.hasAudio;
+  if (hasAudio === undefined) {
+    const probed = await probeVideo(sourcePath).catch(() => ({ hasAudio: true }));
+    hasAudio = probed.hasAudio;
+  }
 
   const args = [
     '-y',
@@ -237,22 +260,40 @@ async function renderClipToFile(
     start.toFixed(2),
     '-i',
     sourcePath,
-    '-t',
-    duration.toFixed(2),
-    '-avoid_negative_ts',
-    'make_zero',
   ];
+
+  if (!hasAudio) {
+    args.push(
+      '-f',
+      'lavfi',
+      '-t',
+      duration.toFixed(2),
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=48000'
+    );
+  }
+
+  args.push('-t', duration.toFixed(2), '-avoid_negative_ts', 'make_zero');
 
   if (format === 'vertical') {
     args.push(
       '-vf',
-      "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=1080:1920:flags=fast_bilinear"
+      "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=720:1280:flags=fast_bilinear,setsar=1,format=yuv420p"
     );
   } else {
-    args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
+    args.push(
+      '-vf',
+      "scale='min(1280,iw)':-2:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p"
+    );
   }
 
-  // Bounded threads + zerolatency ultrafast preset + atomic rename prevents OOM and partial-read corruption
+  if (!hasAudio) {
+    args.push('-map', '0:v:0', '-map', '1:a:0', '-shortest');
+  } else {
+    args.push('-map', '0:v:0', '-map', '0:a:0');
+  }
+
+  // Uniform H.264 + AAC parameters guarantee zero-corruption mpegts concatenation
   args.push(
     '-c:v',
     'libx264',
@@ -261,11 +302,17 @@ async function renderClipToFile(
     '-tune',
     'zerolatency',
     '-crf',
-    '23',
+    '24',
+    '-r',
+    '30',
+    '-g',
+    '30',
+    '-video_track_timescale',
+    '90000',
     '-pix_fmt',
     'yuv420p',
     '-threads',
-    '2',
+    threads,
     '-max_muxing_queue_size',
     '1024',
     '-c:a',
@@ -289,6 +336,25 @@ async function renderClipToFile(
   } catch (err) {
     await fsp.rm(tmpPath, { force: true }).catch(() => {});
     throw err;
+  }
+}
+
+async function verifyMp4Playable(filePath: string): Promise<void> {
+  const stat = await fsp.stat(filePath);
+  if (stat.size < 1024) {
+    throw new Error('El archivo MP4 generado está vacío.');
+  }
+  const probed = await probeVideo(filePath);
+  if (!probed.videoCodec || probed.durationSeconds <= 0) {
+    throw new Error('El archivo MP4 no contiene pistas de video válidas.');
+  }
+  const { stderr } = await runProcess(
+    'ffmpeg',
+    ['-v', 'error', '-i', filePath, '-f', 'null', '-'],
+    120_000
+  );
+  if (stderr.trim().length > 0) {
+    throw new Error(`Validación MP4 detectó errores: ${stderr.slice(0, 200)}`);
   }
 }
 
@@ -470,24 +536,33 @@ async function extractFrameToFile(
   try {
     await fsp.access(framePath);
   } catch {
-    await runProcess(
-      'ffmpeg',
-      [
-        '-y',
-        '-ss',
-        Math.max(0, timestampSeconds).toFixed(2),
-        '-i',
-        sourcePath,
-        '-frames:v',
-        '1',
-        '-vf',
-        `scale='min(${width},iw)':-2`,
-        '-q:v',
-        '2',
-        framePath,
-      ],
-      20_000
-    );
+    const tmpFrame = `${framePath}.tmp.jpg`;
+    try {
+      await runProcess(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          Math.max(0, timestampSeconds).toFixed(2),
+          '-i',
+          sourcePath,
+          '-frames:v',
+          '1',
+          '-vf',
+          `scale='min(${width},iw)':-2:flags=fast_bilinear`,
+          '-q:v',
+          '3',
+          '-threads',
+          '2',
+          tmpFrame,
+        ],
+        20_000
+      );
+      await fsp.rename(tmpFrame, framePath);
+    } catch (err) {
+      await fsp.rm(tmpFrame, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 }
 
@@ -622,7 +697,17 @@ async function runVideoAnalysisPipeline(
     await fsp.mkdir(clipsDir, { recursive: true });
     await fsp.mkdir(framesDir, { recursive: true });
 
-    const stat = await fsp.stat(sourcePath);
+    const [stat, sourceProbe] = await Promise.all([
+      fsp.stat(sourcePath),
+      probeVideo(sourcePath).catch(() => ({
+        durationSeconds: meta.durationSeconds,
+        width: meta.width,
+        height: meta.height,
+        hasAudio: true,
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+      })),
+    ]);
     let uploadPath = sourcePath;
     let uploadMimeType = meta.mimeType || 'video/mp4';
 
@@ -637,17 +722,18 @@ async function runVideoAnalysisPipeline(
       if (existingProxy && existingProxy.size > 0) {
         await updateStage(
           'preparing',
-          'Reutilizando copia rápida del video para reintentar el análisis...'
+          'Reutilizando copia ligera para análisis rápido...'
         );
       } else {
         await updateStage(
           'preparing',
-          'Optimizando copia ultrarrápida para analizar audio e imagen completos...'
+          'Creando copia ultrarrápida para analizar todo el video...'
         );
-        const targetFps = meta.durationSeconds > 1200 ? '0.5' : '1';
+        const targetFps = meta.durationSeconds > 600 ? '0.5' : '1';
+        const tmpProxyPath = `${proxyPath}.part.mp4`;
         const commonProxyOutputArgs = [
           '-vf',
-          `scale='min(480,iw)':-2,fps=${targetFps}`,
+          `scale='min(360,iw)':-2:flags=fast_bilinear,fps=${targetFps}`,
           '-c:v',
           'libx264',
           '-preset',
@@ -657,31 +743,29 @@ async function runVideoAnalysisPipeline(
           '-crf',
           '35',
           '-threads',
-          '0',
-          '-c:a',
-          'aac',
-          '-ac',
-          '1',
-          '-ar',
-          '16000',
-          '-b:a',
-          '32k',
+          '2',
+          ...(sourceProbe.hasAudio
+            ? ['-c:a', 'aac', '-ac', '1', '-ar', '16000', '-b:a', '24k']
+            : ['-an']),
           '-movflags',
           '+faststart',
-          proxyPath,
+          tmpProxyPath,
         ];
         try {
           await runProcess(
             'ffmpeg',
             ['-y', '-skip_frame:v', 'nokey', '-i', sourcePath, ...commonProxyOutputArgs],
-            15 * 60 * 1000
+            10 * 60 * 1000
           );
+          await fsp.rename(tmpProxyPath, proxyPath);
         } catch {
+          await fsp.rm(tmpProxyPath, { force: true }).catch(() => {});
           await runProcess(
             'ffmpeg',
             ['-y', '-i', sourcePath, ...commonProxyOutputArgs],
-            20 * 60 * 1000
+            15 * 60 * 1000
           );
+          await fsp.rename(tmpProxyPath, proxyPath);
         }
       }
       uploadPath = proxyPath;
@@ -689,7 +773,7 @@ async function runVideoAnalysisPipeline(
     } else {
       await updateStage(
         'preparing',
-        'Preparando archivo de video para análisis...'
+        'Preparando video para análisis rápido...'
       );
     }
 
@@ -738,12 +822,12 @@ async function runVideoAnalysisPipeline(
       if (Date.now() - pollStart > maxPollMs) {
         throw new Error('El procesamiento del video tardó demasiado tiempo.');
       }
-      await sleep(800);
+      await sleep(350);
       try {
         fileStatus = await ai.files.get({ name: geminiFileName });
       } catch (pollErr) {
         if (!isTransientApiError(pollErr)) throw pollErr;
-        await sleep(1500);
+        await sleep(800);
       }
     }
 
@@ -759,10 +843,19 @@ async function runVideoAnalysisPipeline(
     const wantsThumbs =
       options.mode === 'both' || options.mode === 'thumbnails';
     const clipCount = wantsClips
-      ? Math.min(Math.max(options.clipCount || 6, 2), 14)
+      ? Math.min(Math.max(Math.round(Number(options.clipCount) || 6), 1), 15)
       : 0;
+    const targetClipDur = Math.min(
+      Math.max(Math.round(Number(options.clipDurationSeconds) || 30), 5),
+      Math.max(5, Math.min(180, totalSec))
+    );
+    const minClipDur = Math.max(4, Math.min(totalSec, Math.round(targetClipDur * 0.7)));
+    const maxClipDur = Math.min(
+      totalSec,
+      Math.max(minClipDur + 2, Math.round(targetClipDur * 1.3))
+    );
     const thumbCount = wantsThumbs
-      ? Math.min(Math.max(options.thumbnailCount || 6, 2), 12)
+      ? Math.min(Math.max(Math.round(Number(options.thumbnailCount) || 6), 1), 12)
       : 0;
 
     await updateStage(
@@ -789,20 +882,20 @@ ${formatInstruction}
 Reglas:
 1. Todos los tiempos (startSeconds, endSeconds) deben estar dentro de [0, ${totalSec}].
 2. Distribuye los hallazgos a lo largo de TODO el video (inicio, desarrollo y cierre).
-3. Cada clip debe durar entre 15 y 70 segundos (o proporcional si el video dura menos) sin cortar frases a la mitad.
-4. Devuelve ${clipCount} clips con título, gancho inicial, descripción breve y motivo de selección.
-5. Todo en español natural.`
+3. Cada clip debe durar aproximadamente ${targetClipDur} segundos (entre ${minClipDur}s y ${maxClipDur}s, o proporcional si el video dura menos) sin cortar frases a la mitad.
+4. Devuelve EXACTAMENTE ${clipCount} clips con título, gancho inicial, descripción breve y motivo de selección.${wantsThumbs ? `\n5. Incluye también ${thumbCount} instantes clave expresivos en moments si necesitas más variedad visual.` : ''}
+Todo en español natural.`
       : `Eres un director editorial experto. Analiza el video completo (duración total: ${totalSec}s = ${totalFormatted}).
 ${focusInstruction}
 ${formatInstruction}
 
 Reglas:
-1. Devuelve ${thumbCount} instantes visuales más representativos o expresivos (moments) distribuidos en TODO el video dentro de [0, ${totalSec}], con una etiqueta breve en español.
+1. Devuelve EXACTAMENTE ${thumbCount} instantes visuales más representativos o expresivos (moments) distribuidos en TODO el video dentro de [0, ${totalSec}], con una etiqueta breve en español.
 2. Incluye también un resumen breve, temas clave y capítulos del video.
 3. Todo en español natural.`;
 
     const mediaResolution =
-      totalSec > 900
+      totalSec > 120
         ? MediaResolution.MEDIA_RESOLUTION_LOW
         : MediaResolution.MEDIA_RESOLUTION_MEDIUM;
 
@@ -975,12 +1068,15 @@ Reglas:
       .sort((a, b) => a.startSeconds - b.startSeconds);
 
     const normalizedClips: AnalyzedClip[] = wantsClips
-      ? (parsed.clips || []).map((c, idx) => {
+      ? (parsed.clips || []).slice(0, clipCount).map((c, idx) => {
           const start = Math.round(
             clamp(c.startSeconds, 0, Math.max(0, totalSec - 2))
           );
-          const minEnd = Math.min(totalSec, start + 3);
-          const end = Math.round(clamp(c.endSeconds, minEnd, totalSec));
+          const minEnd = Math.min(totalSec, start + Math.min(minClipDur, Math.max(3, totalSec - start)));
+          let end = Math.round(clamp(c.endSeconds, minEnd, totalSec));
+          if (end - start > maxClipDur) {
+            end = Math.min(totalSec, start + targetClipDur);
+          }
           return {
             id: `clip-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
             title: c.title || `Clip ${idx + 1}`,
@@ -1030,40 +1126,40 @@ Reglas:
       thumbnails: normalizedThumbnails,
     };
 
-    // Queue all thumbnail & clip preview frames in parallel alongside clip rendering
-    const frameTasks: Array<Promise<void>> = [];
+    // Deduplicate frame extraction tasks and run with bounded concurrency (3)
+    const uniqueFrames = new Map<string, { filePath: string; ts: number; width: number }>();
     for (const thumb of normalizedThumbnails) {
-      const frameCache = path.join(
-        framesDir,
-        `${thumb.timestampSeconds.toFixed(1)}_1280.jpg`
-      );
-      frameTasks.push(
-        extractFrameToFile(
-          sourcePath,
-          frameCache,
-          thumb.timestampSeconds,
-          1280
-        ).catch(() => {})
-      );
+      const ts = thumb.timestampSeconds;
+      const key = `${ts.toFixed(1)}_1280`;
+      if (!uniqueFrames.has(key)) {
+        uniqueFrames.set(key, {
+          filePath: path.join(framesDir, `${key}.jpg`),
+          ts,
+          width: 1280,
+        });
+      }
     }
     for (const clip of normalizedClips) {
       const clipPreviewTime = Math.min(
         totalSec,
         clip.startSeconds + Math.min(2, (clip.endSeconds - clip.startSeconds) / 2)
       );
-      frameTasks.push(
-        extractFrameToFile(
-          sourcePath,
-          path.join(framesDir, `${clipPreviewTime.toFixed(1)}_480.jpg`),
-          clipPreviewTime,
-          480
-        ).catch(() => {})
-      );
+      const key = `${clipPreviewTime.toFixed(1)}_480`;
+      if (!uniqueFrames.has(key)) {
+        uniqueFrames.set(key, {
+          filePath: path.join(framesDir, `${key}.jpg`),
+          ts: clipPreviewTime,
+          width: 480,
+        });
+      }
     }
+    const frameJobs = Array.from(uniqueFrames.values());
 
     if (normalizedClips.length === 0) {
-      await Promise.all(frameTasks);
-      await updateStage('completed', 'Miniaturas listas para descargar en MP4.', {
+      await runWithConcurrency(frameJobs, 3, async (job) => {
+        await extractFrameToFile(sourcePath, job.filePath, job.ts, job.width).catch(() => {});
+      });
+      await updateStage('completed', 'Miniaturas listas para descargar en MP4 o collage.', {
         analysis: analysisResult,
         renderedClipsCount: 0,
         totalClipsToRender: 0,
@@ -1073,10 +1169,10 @@ Reglas:
       return;
     }
 
-    // Publish results immediately to UI while rendering MP4 clips and frames simultaneously
+    // Publish results immediately to UI while rendering MP4 clips with 2 parallel single-thread workers
     await updateStage(
       'rendering_clips',
-      `Generando clips MP4 en paralelo (0 de ${normalizedClips.length})...`,
+      `Generando clips MP4 rápidos (0 de ${normalizedClips.length})...`,
       {
         analysis: analysisResult,
         renderedClipsCount: 0,
@@ -1086,11 +1182,12 @@ Reglas:
 
     let completedCount = 0;
     const format = options.clipFormat || 'original';
-    // Single 2-thread FFmpeg worker maximizes CPU utilization on 2 vCPUs while halving peak RAM
-    const workerCount = 1;
+    const workerCount = 2;
 
     await Promise.all([
-      Promise.all(frameTasks),
+      runWithConcurrency(frameJobs, 2, async (job) => {
+        await extractFrameToFile(sourcePath, job.filePath, job.ts, job.width).catch(() => {});
+      }),
       runWithConcurrency(normalizedClips, workerCount, async (clip, idx) => {
         const clipPath = path.join(clipsDir, `${clip.id}_${format}.mp4`);
         const fileSize = await renderClipToFile(
@@ -1098,7 +1195,8 @@ Reglas:
           clipPath,
           clip.startSeconds,
           clip.endSeconds,
-          format
+          format,
+          { threads: 1, hasAudio: sourceProbe.hasAudio }
         );
 
         normalizedClips[idx] = {
@@ -1111,7 +1209,7 @@ Reglas:
 
         await updateStage(
           'rendering_clips',
-          `Generando clips MP4 en paralelo (${completedCount} de ${normalizedClips.length})...`,
+          `Generando clips MP4 rápidos (${completedCount} de ${normalizedClips.length})...`,
           {
             analysis: {
               ...analysisResult,
@@ -1605,6 +1703,14 @@ async function startServer() {
 
           try {
             const latestMeta = (await readMeta(videoId)) || meta;
+            const sourceProbe = await probeVideo(sourcePath).catch(() => ({
+              hasAudio: true,
+              durationSeconds: latestMeta.durationSeconds,
+              width: latestMeta.width,
+              height: latestMeta.height,
+              videoCodec: 'h264',
+              audioCodec: 'aac',
+            }));
             const clipsDir = path.join(getVideoDir(videoId), 'clips');
             const segmentPaths: string[] = [];
 
@@ -1654,7 +1760,8 @@ async function startServer() {
                 tempSegPath,
                 item.startSeconds,
                 item.endSeconds,
-                format
+                format,
+                { threads: 2, hasAudio: sourceProbe.hasAudio }
               );
               segmentPaths.push(tempSegPath);
             }
@@ -1662,20 +1769,52 @@ async function startServer() {
             await writeStatus({
               mergeId,
               status: 'processing',
-              message: 'Uniendo todos los clips en un solo archivo MP4...',
+              message: 'Uniendo y verificando el archivo MP4...',
               completedSegments: orderedClips.length,
               totalSegments: orderedClips.length,
             });
 
-            const listPath = path.join(mergeWorkDir, 'concat_list.txt');
-            const listBody = segmentPaths
-              .map((segPath) => `file '${segPath.replace(/'/g, "'\\''")}'`)
-              .join('\n');
-            await fsp.writeFile(listPath, `${listBody}\n`, 'utf-8');
-
+            const tsFiles: string[] = [];
+            const listPath = path.join(mergeWorkDir, 'concat_ts_list.txt');
             const tmpMergedPath = path.join(mergeWorkDir, 'merged.tmp.mp4');
             const mergedPath = path.join(mergeWorkDir, 'merged.mp4');
+            let mergedOk = false;
+
+            // Stage A: Ultra-fast lossless MPEG-TS bitstream concatenation + full decode integrity check
             try {
+              for (let i = 0; i < segmentPaths.length; i++) {
+                const segProbe = await probeVideo(segmentPaths[i]);
+                if (!segProbe.hasAudio || segProbe.videoCodec !== 'h264') {
+                  throw new Error('Incompatible segment stream for TS copy');
+                }
+                const tsPath = path.join(
+                  mergeWorkDir,
+                  `part_${String(i).padStart(2, '0')}.ts`
+                );
+                await runProcess(
+                  'ffmpeg',
+                  [
+                    '-y',
+                    '-i',
+                    segmentPaths[i],
+                    '-c',
+                    'copy',
+                    '-bsf:v',
+                    'h264_mp4toannexb',
+                    '-f',
+                    'mpegts',
+                    tsPath,
+                  ],
+                  120_000
+                );
+                tsFiles.push(tsPath);
+              }
+
+              const listBody = tsFiles
+                .map((tsPath) => `file '${tsPath.replace(/'/g, "'\\''")}'`)
+                .join('\n');
+              await fsp.writeFile(listPath, `${listBody}\n`, 'utf-8');
+
               await runProcess(
                 'ffmpeg',
                 [
@@ -1688,24 +1827,66 @@ async function startServer() {
                   listPath,
                   '-c',
                   'copy',
+                  '-bsf:a',
+                  'aac_adtstoasc',
                   '-movflags',
                   '+faststart',
                   tmpMergedPath,
                 ],
                 5 * 60 * 1000
               );
+
+              await verifyMp4Playable(tmpMergedPath);
+              mergedOk = true;
             } catch {
               await fsp.rm(tmpMergedPath, { force: true }).catch(() => {});
+            }
+
+            // Stage B: Bulletproof filter_complex concat re-encode fallback (handles mixed FPS/res/audio)
+            if (!mergedOk) {
+              const targetDims =
+                format === 'vertical'
+                  ? { w: 720, h: 1280 }
+                  : { w: 1280, h: 720 };
+              const filterParts: string[] = [];
+              const concatInputs: string[] = [];
+
+              for (let i = 0; i < segmentPaths.length; i++) {
+                const segProbe = await probeVideo(segmentPaths[i]).catch(() => ({
+                  hasAudio: true,
+                  durationSeconds: 5,
+                }));
+                filterParts.push(
+                  `[${i}:v]scale=${targetDims.w}:${targetDims.h}:force_original_aspect_ratio=decrease,pad=${targetDims.w}:${targetDims.h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v${i}]`
+                );
+                if (segProbe.hasAudio) {
+                  filterParts.push(
+                    `[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a${i}]`
+                  );
+                } else {
+                  const segDur = Math.max(1, segProbe.durationSeconds || 5).toFixed(2);
+                  filterParts.push(
+                    `anullsrc=channel_layout=stereo:sample_rate=48000:d=${segDur}[a${i}]`
+                  );
+                }
+                concatInputs.push(`[v${i}][a${i}]`);
+              }
+
+              filterParts.push(
+                `${concatInputs.join('')}concat=n=${segmentPaths.length}:v=1:a=1[outv][outa]`
+              );
+
               await runProcess(
                 'ffmpeg',
                 [
                   '-y',
-                  '-f',
-                  'concat',
-                  '-safe',
-                  '0',
-                  '-i',
-                  listPath,
+                  ...segmentPaths.flatMap((p) => ['-i', p]),
+                  '-filter_complex',
+                  filterParts.join(';'),
+                  '-map',
+                  '[outv]',
+                  '-map',
+                  '[outa]',
                   '-c:v',
                   'libx264',
                   '-preset',
@@ -1734,12 +1915,15 @@ async function startServer() {
                 ],
                 10 * 60 * 1000
               );
+
+              await verifyMp4Playable(tmpMergedPath);
             }
 
             await fsp.rename(tmpMergedPath, mergedPath);
 
             await Promise.all([
               fsp.rm(listPath, { force: true }).catch(() => {}),
+              ...tsFiles.map((p) => fsp.rm(p, { force: true }).catch(() => {})),
               ...segmentPaths
                 .filter((p) => p.startsWith(mergeWorkDir))
                 .map((p) => fsp.rm(p, { force: true }).catch(() => {})),
@@ -1753,6 +1937,9 @@ async function startServer() {
               ),
               width: 0,
               height: 0,
+              hasAudio: true,
+              videoCodec: 'h264',
+              audioCodec: 'aac',
             }));
 
             const baseName = sanitizeFilenameForHeader(
@@ -1847,7 +2034,16 @@ async function startServer() {
           return;
         }
 
+        const stat = await fsp.stat(mergedPath);
+        if (stat.size < 1024) {
+          res.status(500).json({ error: 'El video unido está dañado o incompleto.' });
+          return;
+        }
+
         const isDownload = req.query.download === '1';
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Cache-Control', 'no-store');
+
         if (isDownload) {
           const requestedName =
             typeof req.query.name === 'string' && req.query.name
@@ -1857,9 +2053,11 @@ async function startServer() {
             'Content-Disposition',
             `attachment; filename="${requestedName}"`
           );
+          res.setHeader('Content-Length', String(stat.size));
+          fs.createReadStream(mergedPath).pipe(res);
+          return;
         }
 
-        res.setHeader('Content-Type', 'video/mp4');
         res.sendFile(mergedPath);
       } catch (err) {
         res.status(500).json({

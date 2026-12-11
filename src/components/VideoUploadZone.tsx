@@ -1,5 +1,13 @@
 import React, { useRef, useState } from 'react';
-import { Upload, Film, Scissors, Image as ImageIcon, AlertCircle } from 'lucide-react';
+import {
+  Upload,
+  Film,
+  Scissors,
+  Image as ImageIcon,
+  AlertCircle,
+  Minus,
+  Plus,
+} from 'lucide-react';
 import type { AnalysisMode, AnalyzeRequest, ClipFormat } from '../types/studio';
 
 interface VideoUploadZoneProps {
@@ -7,25 +15,44 @@ interface VideoUploadZoneProps {
   errorMessage?: string | null;
   initialFormat: ClipFormat;
   initialMode?: AnalysisMode;
+  initialClipCount?: number;
+  initialClipDurationSeconds?: number;
+  initialThumbnailCount?: number;
 }
+
+const DURATION_PRESETS = [15, 30, 45, 60];
 
 export const VideoUploadZone: React.FC<VideoUploadZoneProps> = ({
   onFileSelected,
   errorMessage,
   initialFormat,
   initialMode = 'both',
+  initialClipCount = 6,
+  initialClipDurationSeconds = 30,
+  initialThumbnailCount = 6,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [clipFormat, setClipFormat] = useState<ClipFormat>(initialFormat);
   const [mode, setMode] = useState<AnalysisMode>(initialMode);
+  const [clipCount, setClipCount] = useState<number>(initialClipCount);
+  const [clipDurationSeconds, setClipDurationSeconds] = useState<number>(
+    initialClipDurationSeconds
+  );
+  const [thumbnailCount, setThumbnailCount] = useState<number>(
+    initialThumbnailCount
+  );
+
+  const clampInt = (val: number, min: number, max: number) =>
+    Math.min(max, Math.max(min, Math.round(Number.isFinite(val) ? val : min)));
 
   const buildAutomaticOptions = (): AnalyzeRequest => ({
     mode,
     clipFormat,
     focusPrompt: '',
-    clipCount: 6,
-    thumbnailCount: 6,
+    clipCount: clampInt(clipCount, 1, 15),
+    clipDurationSeconds: clampInt(clipDurationSeconds, 5, 180),
+    thumbnailCount: clampInt(thumbnailCount, 1, 12),
   });
 
   const handleFiles = (files: FileList | null) => {
@@ -40,7 +67,7 @@ export const VideoUploadZone: React.FC<VideoUploadZoneProps> = ({
           Sube tu video y descarga clips o miniaturas listos en MP4
         </h1>
         <p className="mt-3 text-base leading-relaxed text-slate-400">
-          Elige si deseas extraer clips, miniaturas o ambos. Analizamos videos de hasta 50 minutos para descargar clips en MP4, unirlos en un solo video o crear collages en PNG o JPG.
+          Elige cuántos clips, de qué duración y cuántas miniaturas deseas extraer. Analizamos videos de hasta 50 minutos para descargar clips en MP4, unirlos en un solo video o crear collages en PNG o JPG.
         </p>
       </div>
 
@@ -75,7 +102,7 @@ export const VideoUploadZone: React.FC<VideoUploadZoneProps> = ({
             fileInputRef.current?.click();
           }
         }}
-        className={`group flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-8 py-12 text-center transition-colors ${
+        className={`group flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-8 py-10 text-center transition-colors ${
           isDragging
             ? 'border-blue-400 bg-blue-500/10'
             : 'border-white/15 bg-[#11151D] hover:border-blue-400/60 hover:bg-[#141923]'
@@ -92,21 +119,21 @@ export const VideoUploadZone: React.FC<VideoUploadZoneProps> = ({
           }}
         />
 
-        <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-xl border border-white/10 bg-[#181E29] text-blue-400 transition-transform duration-150 group-hover:scale-105">
-          <Upload className="h-6 w-6" />
+        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl border border-white/10 bg-[#181E29] text-blue-400 transition-transform duration-150 group-hover:scale-105">
+          <Upload className="h-5 w-5" />
         </div>
 
         <h2 className="font-display text-xl font-semibold text-white">
           Arrastra tu video aquí o selecciónalo para empezar
         </h2>
-        <p className="mt-2 max-w-lg text-sm text-slate-400">
-          Todo es automático: procesamos el metraje a alta velocidad y exportamos cada resultado en formato MP4.
+        <p className="mt-1.5 max-w-lg text-sm text-slate-400">
+          Ajusta cantidad y duración antes de subir o deja los valores recomendados.
         </p>
 
-        {/* Compact Mode & Format Switches (stop propagation so clicking controls doesn't open file dialog) */}
+        {/* Compact Mode, Format & Quantity/Duration Switches */}
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mt-6 flex flex-col items-center gap-3"
+          className="mt-6 flex w-full max-w-2xl flex-col items-center gap-3.5"
         >
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             <span className="text-xs text-slate-400">Qué deseas crear:</span>
@@ -149,7 +176,7 @@ export const VideoUploadZone: React.FC<VideoUploadZoneProps> = ({
 
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             <span className="text-xs text-slate-400">
-              {mode === 'thumbnails' ? 'Formato MP4 inicial:' : 'Formato de clips:'}
+              {mode === 'thumbnails' ? 'Formato inicial:' : 'Formato de clips:'}
             </span>
             <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#090B0F] p-1">
               <button
@@ -175,6 +202,125 @@ export const VideoUploadZone: React.FC<VideoUploadZoneProps> = ({
                 Vertical 9:16 (Reels / Shorts)
               </button>
             </div>
+          </div>
+
+          {/* Editable Counts & Clip Duration */}
+          <div className="flex flex-wrap items-center justify-center gap-4 border-t border-white/[0.06] pt-3.5 w-full">
+            {mode !== 'thumbnails' && (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-400 whitespace-nowrap">Clips:</span>
+                  <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#090B0F] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setClipCount((c) => clampInt(c - 1, 1, 15))}
+                      aria-label="Reducir cantidad de clips"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-[#171C26] hover:text-white"
+                    >
+                      <Minus className="h-3 w-3" />
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      max={15}
+                      value={clipCount}
+                      onChange={(e) =>
+                        setClipCount(clampInt(Number(e.target.value), 1, 15))
+                      }
+                      aria-label="Cantidad de clips"
+                      className="w-10 bg-transparent text-center font-mono text-xs text-white tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setClipCount((c) => clampInt(c + 1, 1, 15))}
+                      aria-label="Aumentar cantidad de clips"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-[#171C26] hover:text-white"
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <span className="text-xs text-slate-400 whitespace-nowrap">
+                    Duración clip:
+                  </span>
+                  <div className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#090B0F] p-0.5">
+                    {DURATION_PRESETS.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setClipDurationSeconds(sec)}
+                        className={`rounded-md px-2 py-1 text-xs font-mono tabular-nums transition-colors whitespace-nowrap shrink-0 ${
+                          clipDurationSeconds === sec
+                            ? 'bg-[#1D2534] text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                    <div className="ml-1 flex items-center border-l border-white/10 pl-1.5 pr-1">
+                      <input
+                        type="number"
+                        min={5}
+                        max={180}
+                        value={clipDurationSeconds}
+                        onChange={(e) =>
+                          setClipDurationSeconds(
+                            clampInt(Number(e.target.value), 5, 180)
+                          )
+                        }
+                        aria-label="Duración personalizada en segundos"
+                        className="w-10 bg-transparent text-center font-mono text-xs text-white tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                      />
+                      <span className="text-[11px] font-mono text-slate-500">s</span>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {mode !== 'clips' && (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400 whitespace-nowrap">
+                  Miniaturas:
+                </span>
+                <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#090B0F] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setThumbnailCount((n) => clampInt(n - 1, 1, 12))
+                    }
+                    aria-label="Reducir cantidad de miniaturas"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-[#171C26] hover:text-white"
+                  >
+                    <Minus className="h-3 w-3" />
+                  </button>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={thumbnailCount}
+                    onChange={(e) =>
+                      setThumbnailCount(clampInt(Number(e.target.value), 1, 12))
+                    }
+                    aria-label="Cantidad de miniaturas"
+                    className="w-10 bg-transparent text-center font-mono text-xs text-white tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setThumbnailCount((n) => clampInt(n + 1, 1, 12))
+                    }
+                    aria-label="Aumentar cantidad de miniaturas"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-[#171C26] hover:text-white"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

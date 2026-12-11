@@ -45,6 +45,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [mergeFormat, setMergeFormat] = useState<ClipFormat>(defaultFormat);
   const [isMerging, setIsMerging] = useState(false);
+  const [isDownloadingMerged, setIsDownloadingMerged] = useState(false);
   const [mergeProgressMessage, setMergeProgressMessage] = useState<string | null>(null);
   const isMountedRef = useRef(true);
 
@@ -99,6 +100,42 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
 
   const getClipFormat = (clip: AnalyzedClip): ClipFormat =>
     exportFormats[clip.id] || clip.renderedFormat || defaultFormat;
+
+  const downloadVerifiedMp4 = async (url: string, filename: string) => {
+    if (isMountedRef.current) setIsDownloadingMerged(true);
+    try {
+      const response = await fetch(url, { cache: 'no-store' });
+      if (!response.ok) {
+        const errData = (await response.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(
+          errData.error || 'No se pudo descargar el archivo MP4 unido.'
+        );
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('video/')) {
+        throw new Error('La respuesta recibida no es un archivo MP4 válido.');
+      }
+
+      const blob = await response.blob();
+      if (blob.size < 1024) {
+        throw new Error('El video MP4 recibido está vacío o incompleto.');
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    } finally {
+      if (isMountedRef.current) setIsDownloadingMerged(false);
+    }
+  };
 
   const handleMergeClips = async () => {
     if (visibleClips.length < 2 || isMerging) return;
@@ -166,7 +203,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
           );
         }
 
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await new Promise((resolve) => setTimeout(resolve, 350));
         if (!isMountedRef.current) return;
 
         const pollRes = await fetch(
@@ -209,13 +246,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       };
       if (!isMountedRef.current) return;
       setMergedResult(result);
-
-      const a = document.createElement('a');
-      a.href = result.downloadUrl;
-      a.download = result.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      await downloadVerifiedMp4(result.downloadUrl, result.filename);
     } catch (err) {
       if (isMountedRef.current) {
         setExportError(
@@ -441,14 +472,38 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <a
-                    href={activeMergedResult.downloadUrl}
-                    download={activeMergedResult.filename}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-500 whitespace-nowrap shrink-0"
+                  <button
+                    type="button"
+                    disabled={isDownloadingMerged}
+                    onClick={() => {
+                      setExportError(null);
+                      void downloadVerifiedMp4(
+                        activeMergedResult.downloadUrl,
+                        activeMergedResult.filename
+                      ).catch((err) => {
+                        if (isMountedRef.current) {
+                          setExportError(
+                            err instanceof Error
+                              ? err.message
+                              : 'No se pudo descargar el MP4 unido.'
+                          );
+                        }
+                      });
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Descargar MP4 unido</span>
-                  </a>
+                    {isDownloadingMerged ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Guardando MP4...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Descargar MP4 unido</span>
+                      </>
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setMergedResult(null)}

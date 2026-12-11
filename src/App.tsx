@@ -27,8 +27,8 @@ import { ChaptersPanel } from './components/ChaptersPanel';
 
 type WorkspaceTab = 'clips' | 'thumbnails' | 'chapters';
 
-const CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB chunks
-const UPLOAD_CONCURRENCY = 6; // 6 parallel streams for faster uploads
+const CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB chunks
+const UPLOAD_CONCURRENCY = 8; // 8 parallel streams for faster uploads
 const MAX_DURATION_SECONDS = 3005; // 50 min + small rounding margin
 
 const DEFAULT_OPTIONS: AnalyzeRequest = {
@@ -36,6 +36,7 @@ const DEFAULT_OPTIONS: AnalyzeRequest = {
   clipFormat: 'original',
   focusPrompt: '',
   clipCount: 6,
+  clipDurationSeconds: 30,
   thumbnailCount: 6,
 };
 
@@ -125,7 +126,7 @@ export default function App() {
       } catch {
         // Ignore transient polling blip
       }
-    }, 500);
+    }, 350);
 
     return () => window.clearInterval(timer);
   }, [videoMeta, activeClip]);
@@ -515,6 +516,9 @@ export default function App() {
             errorMessage={globalError}
             initialFormat={analysisOptions.clipFormat}
             initialMode={analysisOptions.mode}
+            initialClipCount={analysisOptions.clipCount}
+            initialClipDurationSeconds={analysisOptions.clipDurationSeconds}
+            initialThumbnailCount={analysisOptions.thumbnailCount}
           />
         ) : (
           <div className="mx-auto max-w-7xl px-6 py-8 space-y-8">
@@ -551,8 +555,8 @@ export default function App() {
             {/* Optional Re-analyze Config Panel */}
             {showReanalyzeDrawer && (
               <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-5">
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-12 md:items-end">
-                  <div className="md:col-span-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-12 lg:items-end">
+                  <div className="lg:col-span-3">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
                       Enfoque de búsqueda
                     </label>
@@ -565,11 +569,11 @@ export default function App() {
                           focusPrompt: e.target.value,
                         }))
                       }
-                      placeholder="Ej. Momentos graciosos, explicaciones clave..."
+                      placeholder="Ej. Momentos graciosos, claves..."
                       className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
-                  <div className="md:col-span-2">
+                  <div className="lg:col-span-2">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
                       Qué generar
                     </label>
@@ -588,7 +592,7 @@ export default function App() {
                       <option value="thumbnails">Solo Miniaturas</option>
                     </select>
                   </div>
-                  <div className="md:col-span-2">
+                  <div className="lg:col-span-2">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
                       Formato
                     </label>
@@ -602,38 +606,77 @@ export default function App() {
                       }
                       className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
                     >
-                      <option value="original">16:9</option>
-                      <option value="vertical">9:16</option>
+                      <option value="original">16:9 Horizontal</option>
+                      <option value="vertical">9:16 Vertical</option>
                     </select>
                   </div>
-                  <div className="md:col-span-1">
+                  <div className="lg:col-span-1">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                      Cant.
+                      Clips
                     </label>
-                    <select
-                      value={
-                        analysisOptions.mode === 'thumbnails'
-                          ? analysisOptions.thumbnailCount
-                          : analysisOptions.clipCount
-                      }
+                    <input
+                      type="number"
+                      min={1}
+                      max={15}
+                      disabled={analysisOptions.mode === 'thumbnails'}
+                      value={analysisOptions.clipCount}
                       onChange={(e) => {
-                        const val = Number(e.target.value);
-                        setAnalysisOptions((prev) =>
-                          prev.mode === 'thumbnails'
-                            ? { ...prev, thumbnailCount: val }
-                            : { ...prev, clipCount: val, thumbnailCount: val }
+                        const val = Math.min(
+                          15,
+                          Math.max(1, Math.round(Number(e.target.value) || 1))
                         );
+                        setAnalysisOptions((prev) => ({ ...prev, clipCount: val }));
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono focus:border-blue-500 focus:outline-none"
-                    >
-                      <option value={4}>4</option>
-                      <option value={6}>6</option>
-                      <option value={8}>8</option>
-                      <option value={10}>10</option>
-                      <option value={12}>12</option>
-                    </select>
+                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-blue-500 focus:outline-none"
+                    />
                   </div>
-                  <div className="md:col-span-3 flex gap-2">
+                  <div className="lg:col-span-1">
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300 whitespace-nowrap">
+                      Dur. (s)
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={180}
+                      disabled={analysisOptions.mode === 'thumbnails'}
+                      value={analysisOptions.clipDurationSeconds}
+                      onChange={(e) => {
+                        const val = Math.min(
+                          180,
+                          Math.max(5, Math.round(Number(e.target.value) || 30))
+                        );
+                        setAnalysisOptions((prev) => ({
+                          ...prev,
+                          clipDurationSeconds: val,
+                        }));
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="lg:col-span-1">
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300 whitespace-nowrap">
+                      Miniat.
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={12}
+                      disabled={analysisOptions.mode === 'clips'}
+                      value={analysisOptions.thumbnailCount}
+                      onChange={(e) => {
+                        const val = Math.min(
+                          12,
+                          Math.max(1, Math.round(Number(e.target.value) || 1))
+                        );
+                        setAnalysisOptions((prev) => ({
+                          ...prev,
+                          thumbnailCount: val,
+                        }));
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 lg:col-span-2 flex gap-2">
                     <button
                       type="button"
                       onClick={() => {
@@ -643,7 +686,7 @@ export default function App() {
                       className="flex-1 inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      <span>Regenerar ahora</span>
+                      <span>Regenerar</span>
                     </button>
                   </div>
                 </div>

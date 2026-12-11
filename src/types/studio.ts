@@ -69,5 +69,6 @@ export interface AnalyzeRequest {
   clipFormat: ClipFormat;
   focusPrompt: string;
   clipCount: number;
+  clipDurationSeconds: number;
   thumbnailCount: number;
 }

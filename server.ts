@@ -21,6 +21,8 @@ import type {
   AnalyzedClip,
   AnalyzedThumbnail,
   ClipFormat,
+  ExportQuality,
+  ThumbnailStyle,
   VideoAnalysisResult,
   VideoChapter,
   VideoMetadata,
@@ -73,7 +75,10 @@ async function readMeta(videoId: string): Promise<VideoMetadata | null> {
 async function writeMeta(meta: VideoMetadata): Promise<void> {
   const dir = getVideoDir(meta.videoId);
   await fsp.mkdir(dir, { recursive: true });
-  await fsp.writeFile(getMetaPath(meta.videoId), JSON.stringify(meta, null, 2));
+  const metaPath = getMetaPath(meta.videoId);
+  const tmpPath = `${metaPath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+  await fsp.writeFile(tmpPath, JSON.stringify(meta, null, 2));
+  await fsp.rename(tmpPath, metaPath);
 }
 
 async function findSourceFile(videoId: string): Promise<string | null> {
@@ -222,16 +227,98 @@ function sanitizeFilenameForHeader(name: string): string {
 
 type AspectPreset = '16:9' | '9:16' | '1:1';
 
-function getAspectDimensions(aspect: AspectPreset): { width: number; height: number } {
-  if (aspect === '9:16') return { width: 1080, height: 1920 };
-  if (aspect === '1:1') return { width: 1080, height: 1080 };
-  return { width: 1280, height: 720 };
+function normalizeQuality(value: unknown): ExportQuality {
+  if (value === '720p' || value === '1080p' || value === 'original') {
+    return value;
+  }
+  return 'original';
 }
 
-function getCollageDimensions(aspect: AspectPreset): { width: number; height: number } {
+function normalizeThumbnailStyle(value: unknown): ThumbnailStyle {
+  if (
+    value === 'editorial' ||
+    value === 'cinematic' ||
+    value === 'festive' ||
+    value === 'vibrant' ||
+    value === 'monochrome' ||
+    value === 'clean'
+  ) {
+    return value;
+  }
+  return 'clean';
+}
+
+function getQualityVideoConfig(quality: ExportQuality): {
+  crf: string;
+  audioBitrate: string;
+  maxFrameWidth: number;
+  jpegQ: string;
+} {
+  if (quality === '720p') {
+    return { crf: '20', audioBitrate: '128k', maxFrameWidth: 1280, jpegQ: '2' };
+  }
+  if (quality === '1080p') {
+    return { crf: '18', audioBitrate: '160k', maxFrameWidth: 1920, jpegQ: '1' };
+  }
+  return { crf: '16', audioBitrate: '192k', maxFrameWidth: 3840, jpegQ: '1' };
+}
+
+function getAspectDimensions(
+  aspect: AspectPreset,
+  quality: ExportQuality = 'original'
+): { width: number; height: number } {
+  if (quality === '720p') {
+    if (aspect === '9:16') return { width: 720, height: 1280 };
+    if (aspect === '1:1') return { width: 1080, height: 1080 };
+    return { width: 1280, height: 720 };
+  }
+  if (quality === '1080p') {
+    if (aspect === '9:16') return { width: 1080, height: 1920 };
+    if (aspect === '1:1') return { width: 1440, height: 1440 };
+    return { width: 1920, height: 1080 };
+  }
+  // 'original' maximum crisp resolution
   if (aspect === '9:16') return { width: 1080, height: 1920 };
-  if (aspect === '1:1') return { width: 1080, height: 1080 };
-  return { width: 1920, height: 1080 };
+  if (aspect === '1:1') return { width: 2160, height: 2160 };
+  return { width: 2560, height: 1440 };
+}
+
+function getCollageDimensions(
+  aspect: AspectPreset,
+  quality: ExportQuality = 'original'
+): { width: number; height: number } {
+  if (quality === '720p') {
+    if (aspect === '9:16') return { width: 720, height: 1280 };
+    if (aspect === '1:1') return { width: 1080, height: 1080 };
+    return { width: 1280, height: 720 };
+  }
+  if (quality === '1080p') {
+    if (aspect === '9:16') return { width: 1080, height: 1920 };
+    if (aspect === '1:1') return { width: 1440, height: 1440 };
+    return { width: 1920, height: 1080 };
+  }
+  // 'original' ultra-sharp 4K collage
+  if (aspect === '9:16') return { width: 2160, height: 3840 };
+  if (aspect === '1:1') return { width: 2160, height: 2160 };
+  return { width: 3840, height: 2160 };
+}
+
+function getThumbnailStyleFilter(style: ThumbnailStyle): string | null {
+  switch (style) {
+    case 'editorial':
+      return 'eq=contrast=1.10:saturation=1.06:brightness=0.02,unsharp=5:5:0.7:5:5:0.0';
+    case 'cinematic':
+      return 'eq=contrast=1.14:saturation=0.94:brightness=-0.02,colorbalance=rs=0.04:gs=0.01:bs=-0.05:rh=0.03:bh=-0.03,unsharp=5:5:0.5:5:5:0.0';
+    case 'festive':
+      return 'eq=contrast=1.08:saturation=1.14:brightness=0.03,colorbalance=rs=0.06:gs=0.02:bs=-0.04:rm=0.03,drawbox=x=0:y=0:w=iw:h=ih:color=0xD4AF37@0.78:t=8,drawbox=x=12:y=12:w=iw-24:h=ih-24:color=0xB91C1C@0.55:t=3';
+    case 'vibrant':
+      return 'eq=contrast=1.14:saturation=1.28:brightness=0.03,unsharp=5:5:0.8:5:5:0.0';
+    case 'monochrome':
+      return 'hue=s=0,eq=contrast=1.20:brightness=0.01,unsharp=5:5:0.6:5:5:0.0';
+    case 'clean':
+    default:
+      return null;
+  }
 }
 
 async function renderClipToFile(
@@ -240,13 +327,15 @@ async function renderClipToFile(
   startSeconds: number,
   endSeconds: number,
   format: ClipFormat,
-  options: { threads?: number; hasAudio?: boolean } = {}
+  options: { threads?: number; hasAudio?: boolean; quality?: ExportQuality } = {}
 ): Promise<number> {
   const start = Math.max(0, Number(startSeconds) || 0);
   const end = Math.max(start + 1, Number(endSeconds) || start + 5);
   const duration = Math.min(end - start, 300);
-  const tmpPath = `${outputPath}.part.mp4`;
+  const tmpPath = `${outputPath}.${crypto.randomUUID().slice(0, 6)}.part.mp4`;
   const threads = String(options.threads ?? 2);
+  const quality = normalizeQuality(options.quality);
+  const qCfg = getQualityVideoConfig(quality);
 
   let hasAudio = options.hasAudio;
   if (hasAudio === undefined) {
@@ -276,14 +365,23 @@ async function renderClipToFile(
   args.push('-t', duration.toFixed(2), '-avoid_negative_ts', 'make_zero');
 
   if (format === 'vertical') {
+    const vertDims = quality === '720p' ? '720:1280' : '1080:1920';
+    const scaleFlag = quality === 'original' ? 'lanczos' : 'bicubic';
     args.push(
       '-vf',
-      "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=720:1280:flags=fast_bilinear,setsar=1,format=yuv420p"
+      `crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=${vertDims}:flags=${scaleFlag},setsar=1,format=yuv420p`
+    );
+  } else if (quality === 'original') {
+    args.push(
+      '-vf',
+      'scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p'
     );
   } else {
+    const maxW = quality === '720p' ? 1280 : 1920;
+    const scaleFlag = quality === '720p' ? 'fast_bilinear' : 'bicubic';
     args.push(
       '-vf',
-      "scale='min(1280,iw)':-2:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p"
+      `scale='min(${maxW},iw)':-2:flags=${scaleFlag},scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p`
     );
   }
 
@@ -302,7 +400,7 @@ async function renderClipToFile(
     '-tune',
     'zerolatency',
     '-crf',
-    '24',
+    qCfg.crf,
     '-r',
     '30',
     '-g',
@@ -318,7 +416,7 @@ async function renderClipToFile(
     '-c:a',
     'aac',
     '-b:a',
-    '128k',
+    qCfg.audioBitrate,
     '-ar',
     '48000',
     '-ac',
@@ -329,7 +427,7 @@ async function renderClipToFile(
   );
 
   try {
-    await runProcess('ffmpeg', args, 5 * 60 * 1000);
+    await runProcess('ffmpeg', args, 8 * 60 * 1000);
     await fsp.rename(tmpPath, outputPath);
     const stat = await fsp.stat(outputPath);
     return stat.size;
@@ -362,63 +460,124 @@ async function renderImageToMp4(
   imagePath: string,
   outputMp4Path: string,
   aspect: AspectPreset,
-  durationSeconds = 4
+  durationSeconds = 4,
+  quality: ExportQuality = 'original',
+  style: ThumbnailStyle = 'clean'
 ): Promise<number> {
-  const { width, height } = getAspectDimensions(aspect);
+  const { width, height } = getAspectDimensions(aspect, quality);
   const safeDuration = Math.min(Math.max(Number(durationSeconds) || 4, 2), 15);
+  const crf = quality === '720p' ? '20' : quality === '1080p' ? '18' : '16';
+  const styleFilter = getThumbnailStyleFilter(style);
+  const vf = [
+    `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos`,
+    `crop=${width}:${height}`,
+    'setsar=1',
+    ...(styleFilter ? [styleFilter] : []),
+  ].join(',');
 
-  await runProcess(
-    'ffmpeg',
-    [
-      '-y',
-      '-loop',
-      '1',
-      '-framerate',
-      '30',
-      '-i',
-      imagePath,
-      '-f',
-      'lavfi',
-      '-i',
-      'anullsrc=channel_layout=stereo:sample_rate=48000',
-      '-t',
-      String(safeDuration),
-      '-vf',
-      `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`,
-      '-c:v',
-      'libx264',
-      '-preset',
-      'ultrafast',
-      '-tune',
-      'stillimage',
-      '-crf',
-      '19',
-      '-pix_fmt',
-      'yuv420p',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '96k',
-      '-shortest',
-      '-movflags',
-      '+faststart',
-      outputMp4Path,
-    ],
-    60_000
-  );
+  const tmpMp4 = `${outputMp4Path}.${crypto.randomUUID().slice(0, 6)}.part.mp4`;
+  try {
+    await runProcess(
+      'ffmpeg',
+      [
+        '-y',
+        '-loop',
+        '1',
+        '-framerate',
+        '30',
+        '-i',
+        imagePath,
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=48000',
+        '-t',
+        String(safeDuration),
+        '-vf',
+        vf,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-tune',
+        'stillimage',
+        '-crf',
+        crf,
+        '-pix_fmt',
+        'yuv420p',
+        '-threads',
+        '2',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-shortest',
+        '-movflags',
+        '+faststart',
+        tmpMp4,
+      ],
+      60_000
+    );
+    await fsp.rename(tmpMp4, outputMp4Path);
+    const stat = await fsp.stat(outputMp4Path);
+    return stat.size;
+  } catch (err) {
+    await fsp.rm(tmpMp4, { force: true }).catch(() => {});
+    throw err;
+  }
+}
 
-  const stat = await fsp.stat(outputMp4Path);
-  return stat.size;
+async function renderStyledFrameFile(
+  sourceImagePath: string,
+  outputPath: string,
+  aspect: AspectPreset,
+  quality: ExportQuality,
+  style: ThumbnailStyle,
+  isPng: boolean
+): Promise<void> {
+  const { width, height } = getAspectDimensions(aspect, quality);
+  const styleFilter = getThumbnailStyleFilter(style);
+  const vf = [
+    `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos`,
+    `crop=${width}:${height}`,
+    'setsar=1',
+    ...(styleFilter ? [styleFilter] : []),
+  ].join(',');
+
+  const tmpOut = `${outputPath}.${crypto.randomUUID().slice(0, 6)}.tmp.${isPng ? 'png' : 'jpg'}`;
+  try {
+    await runProcess(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        sourceImagePath,
+        '-vf',
+        vf,
+        '-frames:v',
+        '1',
+        ...(isPng ? [] : ['-q:v', '1']),
+        tmpOut,
+      ],
+      30_000
+    );
+    await fsp.rename(tmpOut, outputPath);
+  } catch (err) {
+    await fsp.rm(tmpOut, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 async function renderCollageImages(
   framePaths: string[],
   collageJpgPath: string,
   collagePngPath: string,
-  aspect: AspectPreset
+  aspect: AspectPreset,
+  quality: ExportQuality = 'original',
+  style: ThumbnailStyle = 'clean'
 ): Promise<{ jpgBytes: number; pngBytes: number }> {
   const count = framePaths.length;
-  const { width: W, height: H } = getCollageDimensions(aspect);
+  const { width: W, height: H } = getCollageDimensions(aspect, quality);
 
   let cols = 2;
   let rows = 1;
@@ -461,8 +620,9 @@ async function renderCollageImages(
     }
   }
 
-  const gap = 12;
-  const outerPad = 24;
+  const scaleFactor = W >= 3000 ? 2 : 1;
+  const gap = 12 * scaleFactor;
+  const outerPad = 24 * scaleFactor;
   const availW = W - outerPad * 2 - (cols - 1) * gap;
   const availH = H - outerPad * 2 - (rows - 1) * gap;
   const cellW = Math.max(64, Math.floor(availW / cols / 2) * 2);
@@ -470,14 +630,17 @@ async function renderCollageImages(
 
   const gridH = rows * cellH + (rows - 1) * gap;
   const gridStartY = Math.floor((H - gridH) / 2 / 2) * 2;
+  const tileStyle = getThumbnailStyleFilter(style);
+  const bgColor = style === 'festive' ? '0x0C1310' : '0x080B0E';
 
   const filterSteps: string[] = [
-    `color=c=#090B0F:s=${W}x${H}:d=1[bg0]`,
+    `color=c=${bgColor}:s=${W}x${H}:d=1[bg0]`,
   ];
 
   for (let i = 0; i < count; i++) {
+    const baseTile = `[${i}:v]scale=${cellW}:${cellH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${cellW}:${cellH},setsar=1`;
     filterSteps.push(
-      `[${i}:v]scale=${cellW}:${cellH}:force_original_aspect_ratio=increase,crop=${cellW}:${cellH},setsar=1[v${i}]`
+      tileStyle ? `${baseTile},${tileStyle}[v${i}]` : `${baseTile}[v${i}]`
     );
   }
 
@@ -515,7 +678,7 @@ async function renderCollageImages(
 
   await runProcess(
     'ffmpeg',
-    ['-y', '-i', collagePngPath, '-q:v', '2', collageJpgPath],
+    ['-y', '-i', collagePngPath, '-q:v', '1', collageJpgPath],
     30_000
   );
 
@@ -531,12 +694,13 @@ async function extractFrameToFile(
   sourcePath: string,
   framePath: string,
   timestampSeconds: number,
-  width = 1280
+  width = 1920,
+  jpegQ = '1'
 ): Promise<void> {
   try {
     await fsp.access(framePath);
   } catch {
-    const tmpFrame = `${framePath}.tmp.jpg`;
+    const tmpFrame = `${framePath}.${crypto.randomUUID().slice(0, 6)}.tmp.jpg`;
     try {
       await runProcess(
         'ffmpeg',
@@ -549,9 +713,9 @@ async function extractFrameToFile(
           '-frames:v',
           '1',
           '-vf',
-          `scale='min(${width},iw)':-2:flags=fast_bilinear`,
+          `scale='min(${width},iw)':-2:flags=lanczos`,
           '-q:v',
-          '3',
+          jpegQ,
           '-threads',
           '2',
           tmpFrame,
@@ -1067,6 +1231,10 @@ Reglas:
       })
       .sort((a, b) => a.startSeconds - b.startSeconds);
 
+    const clipQuality = normalizeQuality(options.clipQuality);
+    const thumbQuality = normalizeQuality(options.thumbnailQuality);
+    const qThumbCfg = getQualityVideoConfig(thumbQuality);
+
     const normalizedClips: AnalyzedClip[] = wantsClips
       ? (parsed.clips || []).slice(0, clipCount).map((c, idx) => {
           const start = Math.round(
@@ -1088,6 +1256,7 @@ Reglas:
             suggestedCaption: c.suggestedCaption || '',
             ready: false,
             renderedFormat: options.clipFormat || 'original',
+            renderedQuality: clipQuality,
           };
         })
       : [];
@@ -1127,15 +1296,17 @@ Reglas:
     };
 
     // Deduplicate frame extraction tasks and run with bounded concurrency (3)
-    const uniqueFrames = new Map<string, { filePath: string; ts: number; width: number }>();
+    const uniqueFrames = new Map<string, { filePath: string; ts: number; width: number; jpegQ: string }>();
     for (const thumb of normalizedThumbnails) {
       const ts = thumb.timestampSeconds;
-      const key = `${ts.toFixed(1)}_1280`;
+      const w = qThumbCfg.maxFrameWidth;
+      const key = `${ts.toFixed(1)}_${w}`;
       if (!uniqueFrames.has(key)) {
         uniqueFrames.set(key, {
           filePath: path.join(framesDir, `${key}.jpg`),
           ts,
-          width: 1280,
+          width: w,
+          jpegQ: qThumbCfg.jpegQ,
         });
       }
     }
@@ -1150,88 +1321,77 @@ Reglas:
           filePath: path.join(framesDir, `${key}.jpg`),
           ts: clipPreviewTime,
           width: 480,
+          jpegQ: '2',
         });
       }
     }
     const frameJobs = Array.from(uniqueFrames.values());
+    await runWithConcurrency(frameJobs, 3, async (job) => {
+      await extractFrameToFile(sourcePath, job.filePath, job.ts, job.width, job.jpegQ).catch(() => {});
+    });
 
-    if (normalizedClips.length === 0) {
-      await runWithConcurrency(frameJobs, 3, async (job) => {
-        await extractFrameToFile(sourcePath, job.filePath, job.ts, job.width).catch(() => {});
-      });
-      await updateStage('completed', 'Miniaturas listas para descargar en MP4 o collage.', {
-        analysis: analysisResult,
-        renderedClipsCount: 0,
-        totalClipsToRender: 0,
-        error: undefined,
-      });
-      await fsp.rm(proxyPath, { force: true }).catch(() => {});
-      return;
-    }
-
-    // Publish results immediately to UI while rendering MP4 clips with 2 parallel single-thread workers
+    // Mark workspace completed immediately right after frames (<1s) so user has instant access!
     await updateStage(
-      'rendering_clips',
-      `Generando clips MP4 rápidos (0 de ${normalizedClips.length})...`,
+      'completed',
+      normalizedClips.length === 0
+        ? 'Miniaturas listas para descargar.'
+        : 'Listo: puedes reproducir, ajustar o descargar tus clips y miniaturas.',
       {
         analysis: analysisResult,
         renderedClipsCount: 0,
         totalClipsToRender: normalizedClips.length,
+        error: undefined,
       }
     );
+    await fsp.rm(proxyPath, { force: true }).catch(() => {});
 
-    let completedCount = 0;
+    if (normalizedClips.length === 0) {
+      return;
+    }
+
+    // Background pre-renderer prepares full-quality MP4 files cleanly with 2 single-thread workers
     const format = options.clipFormat || 'original';
-    const workerCount = 2;
+    void (async () => {
+      let completedCount = 0;
+      await runWithConcurrency(normalizedClips, 2, async (clip, idx) => {
+        const clipPath = path.join(clipsDir, `${clip.id}_${format}_${clipQuality}.mp4`);
+        try {
+          const fileSize = fs.existsSync(clipPath)
+            ? (await fsp.stat(clipPath)).size
+            : await renderClipToFile(
+                sourcePath,
+                clipPath,
+                clip.startSeconds,
+                clip.endSeconds,
+                format,
+                { threads: 1, hasAudio: sourceProbe.hasAudio, quality: clipQuality }
+              );
 
-    await Promise.all([
-      runWithConcurrency(frameJobs, 2, async (job) => {
-        await extractFrameToFile(sourcePath, job.filePath, job.ts, job.width).catch(() => {});
-      }),
-      runWithConcurrency(normalizedClips, workerCount, async (clip, idx) => {
-        const clipPath = path.join(clipsDir, `${clip.id}_${format}.mp4`);
-        const fileSize = await renderClipToFile(
-          sourcePath,
-          clipPath,
-          clip.startSeconds,
-          clip.endSeconds,
-          format,
-          { threads: 1, hasAudio: sourceProbe.hasAudio }
-        );
+          normalizedClips[idx] = {
+            ...clip,
+            ready: true,
+            fileSizeBytes: fileSize,
+            renderedFormat: format,
+            renderedQuality: clipQuality,
+          };
+          completedCount++;
 
-        normalizedClips[idx] = {
-          ...clip,
-          ready: true,
-          fileSizeBytes: fileSize,
-          renderedFormat: format,
-        };
-        completedCount++;
-
-        await updateStage(
-          'rendering_clips',
-          `Generando clips MP4 rápidos (${completedCount} de ${normalizedClips.length})...`,
-          {
-            analysis: {
-              ...analysisResult,
-              clips: [...normalizedClips],
-            },
+          const latest = await readMeta(videoId);
+          if (!latest || !latest.analysis) return;
+          await writeMeta({
+            ...latest,
             renderedClipsCount: completedCount,
             totalClipsToRender: normalizedClips.length,
-          }
-        );
-      }),
-    ]);
-
-    await updateStage('completed', 'Todo listo para descargar en MP4.', {
-      analysis: {
-        ...analysisResult,
-        clips: [...normalizedClips],
-      },
-      renderedClipsCount: normalizedClips.length,
-      totalClipsToRender: normalizedClips.length,
-      error: undefined,
-    });
-    await fsp.rm(proxyPath, { force: true }).catch(() => {});
+            analysis: {
+              ...latest.analysis,
+              clips: [...normalizedClips],
+            },
+          });
+        } catch {
+          // Ignore individual background failure; on-demand download renders on request
+        }
+      });
+    })();
   } catch (err) {
     const message = formatFriendlyAnalysisError(err);
     await updateStage('error', 'No se pudo completar el procesamiento.', {
@@ -1463,7 +1623,7 @@ async function startServer() {
     res.json(meta);
   });
 
-  // 6. Extract crisp JPEG frame at exact timestamp (cached)
+  // 6. Extract crisp JPEG frame at exact timestamp (cached, supports optional width & style)
   app.get('/api/videos/:videoId/frame', async (req: Request, res: Response) => {
     try {
       const videoId = String(req.params.videoId);
@@ -1474,15 +1634,43 @@ async function startServer() {
       }
 
       const t = Math.max(0, Number(req.query.t) || 0);
-      const w = Math.min(Math.max(Number(req.query.w) || 960, 240), 1920);
-      const cacheKey = `${t.toFixed(1)}_${w}.jpg`;
-      const framePath = path.join(getVideoDir(videoId), 'frames', cacheKey);
+      const w = Math.min(Math.max(Number(req.query.w) || 960, 240), 3840);
+      const style = normalizeThumbnailStyle(req.query.style);
+      const framesDir = path.join(getVideoDir(videoId), 'frames');
+      await fsp.mkdir(framesDir, { recursive: true });
 
-      await extractFrameToFile(sourcePath, framePath, t, w);
+      const basePath = path.join(framesDir, `${t.toFixed(1)}_${w}.jpg`);
+      await extractFrameToFile(sourcePath, basePath, t, w, w >= 1920 ? '1' : '2');
+
+      let fileToServe = basePath;
+      if (style !== 'clean') {
+        const styledPath = path.join(framesDir, `${t.toFixed(1)}_${w}_${style}.jpg`);
+        if (!fs.existsSync(styledPath)) {
+          const styleFilter = getThumbnailStyleFilter(style);
+          const tmpStyled = `${styledPath}.${crypto.randomUUID().slice(0, 6)}.tmp.jpg`;
+          await runProcess(
+            'ffmpeg',
+            [
+              '-y',
+              '-i',
+              basePath,
+              ...(styleFilter ? ['-vf', styleFilter] : []),
+              '-frames:v',
+              '1',
+              '-q:v',
+              '1',
+              tmpStyled,
+            ],
+            15_000
+          );
+          await fsp.rename(tmpStyled, styledPath);
+        }
+        fileToServe = styledPath;
+      }
 
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'public, max-age=3600');
-      fs.createReadStream(framePath).pipe(res);
+      fs.createReadStream(fileToServe).pipe(res);
     } catch (err) {
       res.status(500).json({
         error:
@@ -1493,7 +1681,7 @@ async function startServer() {
     }
   });
 
-  // 7. Instant download for pre-rendered clip MP4
+  // 7. Instant download for pre-rendered or on-demand clip MP4 with selectable quality
   app.get(
     '/api/videos/:videoId/clips/:clipId/download',
     async (req: Request, res: Response) => {
@@ -1502,6 +1690,7 @@ async function startServer() {
         const clipId = String(req.params.clipId).replace(/[^a-zA-Z0-9_-]/g, '');
         const format: ClipFormat =
           req.query.format === 'vertical' ? 'vertical' : 'original';
+        const quality = normalizeQuality(req.query.quality);
 
         const meta = await readMeta(videoId);
         const sourcePath = await findSourceFile(videoId);
@@ -1524,7 +1713,7 @@ async function startServer() {
 
         const clipsDir = path.join(getVideoDir(videoId), 'clips');
         await fsp.mkdir(clipsDir, { recursive: true });
-        const cachedPath = path.join(clipsDir, `${clipId}_${format}.mp4`);
+        const cachedPath = path.join(clipsDir, `${clipId}_${format}_${quality}.mp4`);
 
         let fileToSend = cachedPath;
         if (!(isExactPreRendered && fs.existsSync(cachedPath))) {
@@ -1532,20 +1721,26 @@ async function startServer() {
             ? cachedPath
             : path.join(
                 clipsDir,
-                `${clipId}_${format}_${Math.round(start)}_${Math.round(end)}.mp4`
+                `${clipId}_${format}_${quality}_${Math.round(start)}_${Math.round(end)}.mp4`
               );
           if (!fs.existsSync(customPath)) {
-            await renderClipToFile(sourcePath, customPath, start, end, format);
+            await renderClipToFile(sourcePath, customPath, start, end, format, {
+              threads: 2,
+              quality,
+            });
           }
           fileToSend = customPath;
         }
 
+        const stat = await fsp.stat(fileToSend);
         const safeTitle = sanitizeFilenameForHeader(clip.title);
         const suffix = format === 'vertical' ? '9x16' : '16x9';
         res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Length', String(stat.size));
         res.setHeader(
           'Content-Disposition',
-          `attachment; filename="${safeTitle}_${suffix}.mp4"`
+          `attachment; filename="${safeTitle}_${suffix}_${quality}.mp4"`
         );
         fs.createReadStream(fileToSend).pipe(res);
       } catch (err) {
@@ -1577,27 +1772,33 @@ async function startServer() {
           return;
         }
 
-        const { startSeconds, endSeconds, format, title } = req.body as {
+        const { startSeconds, endSeconds, format, quality: rawQuality, title } = req.body as {
           startSeconds: number;
           endSeconds: number;
           format: ClipFormat;
+          quality?: ExportQuality;
           title?: string;
         };
+        const quality = normalizeQuality(rawQuality);
 
         await renderClipToFile(
           sourcePath,
           outputPath,
           startSeconds,
           endSeconds,
-          format || 'original'
+          format || 'original',
+          { threads: 2, quality }
         );
 
+        const stat = await fsp.stat(outputPath);
         const safeTitle = sanitizeFilenameForHeader(title || 'clip');
         const suffix = format === 'vertical' ? '9x16' : '16x9';
         res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Length', String(stat.size));
         res.setHeader(
           'Content-Disposition',
-          `attachment; filename="${safeTitle}_${suffix}.mp4"`
+          `attachment; filename="${safeTitle}_${suffix}_${quality}.mp4"`
         );
 
         const stream = fs.createReadStream(outputPath);
@@ -1643,6 +1844,7 @@ async function startServer() {
             title?: string;
           }>;
           format?: ClipFormat;
+          quality?: ExportQuality;
           sortOrder?: 'chronological' | 'current';
         };
 
@@ -1656,6 +1858,7 @@ async function startServer() {
 
         const format: ClipFormat =
           body?.format === 'vertical' ? 'vertical' : 'original';
+        const quality = normalizeQuality(body?.quality);
         const maxDur = Math.max(meta.durationSeconds || 3005, 10);
 
         const sanitizedClips = rawClips
@@ -1691,15 +1894,18 @@ async function startServer() {
           completedSegments: 0,
           totalSegments: orderedClips.length,
         };
-        await fsp.writeFile(statusPath, JSON.stringify(initialStatus));
+        const writeStatus = async (payload: Record<string, unknown>) => {
+          const tmpStatus = `${statusPath}.${crypto.randomUUID().slice(0, 6)}.tmp`;
+          await fsp
+            .writeFile(tmpStatus, JSON.stringify(payload))
+            .then(() => fsp.rename(tmpStatus, statusPath))
+            .catch(() => fsp.rm(tmpStatus, { force: true }).catch(() => {}));
+        };
+
+        await writeStatus(initialStatus);
 
         // Run FFmpeg work asynchronously with concurrency = 1 to prevent memory spikes / server crashes
         void (async () => {
-          const writeStatus = async (payload: Record<string, unknown>) => {
-            await fsp
-              .writeFile(statusPath, JSON.stringify(payload))
-              .catch(() => {});
-          };
 
           try {
             const latestMeta = (await readMeta(videoId)) || meta;
@@ -1730,16 +1936,17 @@ async function startServer() {
               const matchesStored =
                 storedClip &&
                 storedClip.ready === true &&
+                (storedClip.renderedQuality || 'original') === quality &&
                 Math.abs(storedClip.startSeconds - item.startSeconds) < 0.25 &&
                 Math.abs(storedClip.endSeconds - item.endSeconds) < 0.25;
 
               const preRenderedCandidate = path.join(
                 clipsDir,
-                `${item.id}_${format}.mp4`
+                `${item.id}_${format}_${quality}.mp4`
               );
               const customCachedCandidate = path.join(
                 clipsDir,
-                `${item.id}_${format}_${Math.round(item.startSeconds)}_${Math.round(item.endSeconds)}.mp4`
+                `${item.id}_${format}_${quality}_${Math.round(item.startSeconds)}_${Math.round(item.endSeconds)}.mp4`
               );
 
               if (matchesStored && fs.existsSync(preRenderedCandidate)) {
@@ -1761,7 +1968,7 @@ async function startServer() {
                 item.startSeconds,
                 item.endSeconds,
                 format,
-                { threads: 2, hasAudio: sourceProbe.hasAudio }
+                { threads: 2, hasAudio: sourceProbe.hasAudio, quality }
               );
               segmentPaths.push(tempSegPath);
             }
@@ -1842,12 +2049,17 @@ async function startServer() {
               await fsp.rm(tmpMergedPath, { force: true }).catch(() => {});
             }
 
-            // Stage B: Bulletproof filter_complex concat re-encode fallback (handles mixed FPS/res/audio)
+            // Stage B: Bulletproof filter_complex concat re-encode fallback (handles mixed FPS/res/audio at selected quality)
             if (!mergedOk) {
-              const targetDims =
+              const qCfg = getQualityVideoConfig(quality);
+              const fallbackDims =
                 format === 'vertical'
-                  ? { w: 720, h: 1280 }
-                  : { w: 1280, h: 720 };
+                  ? quality === '720p'
+                    ? { w: 720, h: 1280 }
+                    : { w: 1080, h: 1920 }
+                  : quality === '720p'
+                  ? { w: 1280, h: 720 }
+                  : { w: 1920, h: 1080 };
               const filterParts: string[] = [];
               const concatInputs: string[] = [];
 
@@ -1857,7 +2069,7 @@ async function startServer() {
                   durationSeconds: 5,
                 }));
                 filterParts.push(
-                  `[${i}:v]scale=${targetDims.w}:${targetDims.h}:force_original_aspect_ratio=decrease,pad=${targetDims.w}:${targetDims.h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v${i}]`
+                  `[${i}:v]scale=${fallbackDims.w}:${fallbackDims.h}:force_original_aspect_ratio=decrease,pad=${fallbackDims.w}:${fallbackDims.h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v${i}]`
                 );
                 if (segProbe.hasAudio) {
                   filterParts.push(
@@ -1894,7 +2106,7 @@ async function startServer() {
                   '-tune',
                   'zerolatency',
                   '-crf',
-                  '23',
+                  qCfg.crf,
                   '-pix_fmt',
                   'yuv420p',
                   '-threads',
@@ -1904,7 +2116,7 @@ async function startServer() {
                   '-c:a',
                   'aac',
                   '-b:a',
-                  '128k',
+                  qCfg.audioBitrate,
                   '-ar',
                   '48000',
                   '-ac',
@@ -1946,7 +2158,7 @@ async function startServer() {
               path.parse(meta.filename).name
             );
             const suffix = format === 'vertical' ? '9x16' : '16x9';
-            const downloadFilename = `${baseName}_clips_unidos_${suffix}.mp4`;
+            const downloadFilename = `${baseName}_clips_unidos_${suffix}_${quality}.mp4`;
 
             await writeStatus({
               mergeId,
@@ -1957,6 +2169,7 @@ async function startServer() {
               clipCount: orderedClips.length,
               totalDurationSeconds: probedMerged.durationSeconds,
               format,
+              quality,
               previewUrl: `/api/videos/${videoId}/merges/${mergeId}`,
               downloadUrl: `/api/videos/${videoId}/merges/${mergeId}?download=1&name=${encodeURIComponent(downloadFilename)}`,
             });
@@ -2070,7 +2283,7 @@ async function startServer() {
     }
   );
 
-  // 10. Download any single video capture/miniatura directly as MP4
+  // 10. Download any single video capture/miniatura directly as MP4 with quality & style
   app.get('/api/videos/:videoId/frame-mp4', async (req: Request, res: Response) => {
     try {
       const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -2084,30 +2297,36 @@ async function startServer() {
       const rawAspect = String(req.query.aspect || '16:9');
       const aspect: AspectPreset =
         rawAspect === '9:16' || rawAspect === '1:1' ? rawAspect : '16:9';
+      const quality = normalizeQuality(req.query.quality);
+      const style = normalizeThumbnailStyle(req.query.style);
       const aspectKey = aspect.replace(':', 'x');
+      const qCfg = getQualityVideoConfig(quality);
 
       const framesDir = path.join(getVideoDir(videoId), 'frames');
       await fsp.mkdir(framesDir, { recursive: true });
 
-      const framePath = path.join(framesDir, `${t.toFixed(1)}_1280.jpg`);
-      await extractFrameToFile(sourcePath, framePath, t, 1280);
+      const framePath = path.join(framesDir, `${t.toFixed(1)}_${qCfg.maxFrameWidth}.jpg`);
+      await extractFrameToFile(sourcePath, framePath, t, qCfg.maxFrameWidth, qCfg.jpegQ);
 
-      const mp4Path = path.join(framesDir, `${t.toFixed(1)}_${aspectKey}.mp4`);
+      const mp4Path = path.join(framesDir, `${t.toFixed(1)}_${aspectKey}_${quality}_${style}.mp4`);
       if (!fs.existsSync(mp4Path)) {
-        await renderImageToMp4(framePath, mp4Path, aspect, 4);
+        await renderImageToMp4(framePath, mp4Path, aspect, 4, quality, style);
       }
 
+      const stat = await fsp.stat(mp4Path);
       const safeName = sanitizeFilenameForHeader(
         typeof req.query.name === 'string' && req.query.name
           ? req.query.name
           : `captura_${formatTimecode(t).replace(/:/g, '-')}`
       );
       res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(stat.size));
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${safeName}_${aspectKey}.mp4"`
+        `attachment; filename="${safeName}_${aspectKey}_${quality}.mp4"`
       );
-      res.sendFile(mp4Path);
+      fs.createReadStream(mp4Path).pipe(res);
     } catch (err) {
       res.status(500).json({
         error:
@@ -2118,7 +2337,66 @@ async function startServer() {
     }
   });
 
-  // 10b. Combine multiple miniaturas into a crisp collage image (PNG and JPG)
+  // 10a. Download any single video capture/miniatura as PNG (lossless) or JPG (max quality) with style & quality
+  app.get('/api/videos/:videoId/frame-image', async (req: Request, res: Response) => {
+    try {
+      const videoId = String(req.params.videoId).replace(/[^a-zA-Z0-9_-]/g, '');
+      const sourcePath = await findSourceFile(videoId);
+      if (!sourcePath) {
+        res.status(404).json({ error: 'Video no encontrado.' });
+        return;
+      }
+
+      const t = Math.max(0, Number(req.query.t) || 0);
+      const rawAspect = String(req.query.aspect || '16:9');
+      const aspect: AspectPreset =
+        rawAspect === '9:16' || rawAspect === '1:1' ? rawAspect : '16:9';
+      const quality = normalizeQuality(req.query.quality);
+      const style = normalizeThumbnailStyle(req.query.style);
+      const isPng = req.query.format === 'png';
+      const ext = isPng ? 'png' : 'jpg';
+      const aspectKey = aspect.replace(':', 'x');
+      const qCfg = getQualityVideoConfig(quality);
+
+      const framesDir = path.join(getVideoDir(videoId), 'frames');
+      await fsp.mkdir(framesDir, { recursive: true });
+
+      const baseFramePath = path.join(framesDir, `${t.toFixed(1)}_${qCfg.maxFrameWidth}.jpg`);
+      await extractFrameToFile(sourcePath, baseFramePath, t, qCfg.maxFrameWidth, '1');
+
+      const outImagePath = path.join(
+        framesDir,
+        `${t.toFixed(1)}_${aspectKey}_${quality}_${style}.${ext}`
+      );
+      if (!fs.existsSync(outImagePath)) {
+        await renderStyledFrameFile(baseFramePath, outImagePath, aspect, quality, style, isPng);
+      }
+
+      const stat = await fsp.stat(outImagePath);
+      const safeName = sanitizeFilenameForHeader(
+        typeof req.query.name === 'string' && req.query.name
+          ? req.query.name
+          : `miniatura_${formatTimecode(t).replace(/:/g, '-')}`
+      );
+      res.setHeader('Content-Type', isPng ? 'image/png' : 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeName}_${aspectKey}_${quality}.${ext}"`
+      );
+      fs.createReadStream(outImagePath).pipe(res);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo exportar la miniatura.',
+      });
+    }
+  });
+
+  // 10b. Combine multiple miniaturas into a crisp collage image (PNG and JPG) with style & quality
   app.post(
     '/api/videos/:videoId/thumbnails/collage',
     async (req: Request, res: Response) => {
@@ -2142,6 +2420,8 @@ async function startServer() {
             label?: string;
           }>;
           aspect?: AspectPreset;
+          quality?: ExportQuality;
+          style?: ThumbnailStyle;
         };
 
         const rawThumbs = Array.isArray(body?.thumbnails) ? body.thumbnails : [];
@@ -2155,6 +2435,9 @@ async function startServer() {
         const rawAspect = String(body?.aspect || '16:9');
         const aspect: AspectPreset =
           rawAspect === '9:16' || rawAspect === '1:1' ? rawAspect : '16:9';
+        const quality = normalizeQuality(body?.quality);
+        const style = normalizeThumbnailStyle(body?.style);
+        const qCfg = getQualityVideoConfig(quality);
         const aspectKey = aspect.replace(':', 'x');
         const maxDur = Math.max(meta.durationSeconds || 3005, 1);
 
@@ -2171,20 +2454,23 @@ async function startServer() {
         await fsp.mkdir(framesDir, { recursive: true });
 
         const framePaths: string[] = new Array(items.length);
-        await Promise.all(
-          items.map(async (item, idx) => {
+        await runWithConcurrency(
+          items.map((item, idx) => ({ item, idx })),
+          3,
+          async ({ item, idx }) => {
             const framePath = path.join(
               framesDir,
-              `${item.timestampSeconds.toFixed(1)}_1280.jpg`
+              `${item.timestampSeconds.toFixed(1)}_${qCfg.maxFrameWidth}.jpg`
             );
             await extractFrameToFile(
               sourcePath,
               framePath,
               item.timestampSeconds,
-              1280
+              qCfg.maxFrameWidth,
+              '1'
             );
             framePaths[idx] = framePath;
-          })
+          }
         );
 
         const collageJpgPath = path.join(collageWorkDir, 'collage.jpg');
@@ -2193,19 +2479,23 @@ async function startServer() {
           framePaths,
           collageJpgPath,
           collagePngPath,
-          aspect
+          aspect,
+          quality,
+          style
         );
 
         const baseName = sanitizeFilenameForHeader(
           path.parse(meta.filename).name
         );
-        const jpgFilename = `${baseName}_collage_miniaturas_${aspectKey}.jpg`;
-        const pngFilename = `${baseName}_collage_miniaturas_${aspectKey}.png`;
+        const jpgFilename = `${baseName}_collage_${aspectKey}_${quality}_${style}.jpg`;
+        const pngFilename = `${baseName}_collage_${aspectKey}_${quality}_${style}.png`;
 
         res.json({
           collageId,
           thumbCount: items.length,
           aspect,
+          quality,
+          style,
           previewUrl: `/api/videos/${videoId}/collages/${collageId}?format=jpg`,
           jpg: {
             filename: jpgFilename,

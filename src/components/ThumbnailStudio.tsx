@@ -10,7 +10,11 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
-import type { AnalyzedThumbnail } from '../types/studio';
+import type {
+  AnalyzedThumbnail,
+  ExportQuality,
+  ThumbnailStyle,
+} from '../types/studio';
 import { formatBytes, formatTimecode } from '../utils/format';
 
 type AspectPreset = '16:9' | '9:16' | '1:1';
@@ -21,6 +25,8 @@ interface ThumbnailStudioProps {
   durationSeconds: number;
   thumbnails: AnalyzedThumbnail[];
   defaultAspect?: AspectPreset;
+  defaultQuality?: ExportQuality;
+  defaultStyle?: ThumbnailStyle;
   onSeekTo: (seconds: number) => void;
   onUpdateThumbnailTimestamp: (thumbId: string, newTimestamp: number) => void;
 }
@@ -34,10 +40,44 @@ const ASPECT_DIMENSIONS: Record<
   '1:1': { width: 1080, height: 1080, label: 'Cuadrado 1:1' },
 };
 
-function drawCleanFrameToCanvas(
+const QUALITY_OPTIONS: Array<{ value: ExportQuality; label: string }> = [
+  { value: 'original', label: 'Original (Máx.)' },
+  { value: '1080p', label: '1080p' },
+  { value: '720p', label: '720p' },
+];
+
+const STYLE_OPTIONS: Array<{ value: ThumbnailStyle; label: string }> = [
+  { value: 'clean', label: 'Natural' },
+  { value: 'editorial', label: 'Editorial' },
+  { value: 'cinematic', label: 'Cine' },
+  { value: 'festive', label: 'Navideño' },
+  { value: 'vibrant', label: 'Vibrante' },
+  { value: 'monochrome', label: 'B&N' },
+];
+
+function getCanvasFilterForStyle(style: ThumbnailStyle): string {
+  switch (style) {
+    case 'editorial':
+      return 'contrast(1.10) saturate(1.06) brightness(1.02)';
+    case 'cinematic':
+      return 'contrast(1.14) saturate(0.94) sepia(0.08)';
+    case 'festive':
+      return 'contrast(1.08) saturate(1.14) brightness(1.03) sepia(0.06)';
+    case 'vibrant':
+      return 'contrast(1.14) saturate(1.28) brightness(1.03)';
+    case 'monochrome':
+      return 'grayscale(1) contrast(1.20) brightness(1.01)';
+    case 'clean':
+    default:
+      return 'none';
+  }
+}
+
+function drawStyledFrameToCanvas(
   canvas: HTMLCanvasElement,
   frameImg: HTMLImageElement | null,
-  aspect: AspectPreset
+  aspect: AspectPreset,
+  style: ThumbnailStyle
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -46,7 +86,7 @@ function drawCleanFrameToCanvas(
   canvas.width = dims.width;
   canvas.height = dims.height;
 
-  ctx.fillStyle = '#090B0F';
+  ctx.fillStyle = '#080B0E';
   ctx.fillRect(0, 0, dims.width, dims.height);
 
   if (frameImg && frameImg.naturalWidth > 0) {
@@ -67,7 +107,21 @@ function drawCleanFrameToCanvas(
       offsetY = (dims.height - drawH) / 2;
     }
 
+    ctx.save();
+    ctx.filter = getCanvasFilterForStyle(style);
     ctx.drawImage(frameImg, offsetX, offsetY, drawW, drawH);
+    ctx.restore();
+
+    if (style === 'festive') {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(212, 175, 55, 0.85)';
+      ctx.lineWidth = 8;
+      ctx.strokeRect(4, 4, dims.width - 8, dims.height - 8);
+      ctx.strokeStyle = 'rgba(185, 28, 28, 0.65)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(13.5, 13.5, dims.width - 27, dims.height - 27);
+      ctx.restore();
+    }
   }
 }
 
@@ -76,23 +130,30 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   durationSeconds,
   thumbnails,
   defaultAspect = '16:9',
+  defaultQuality = 'original',
+  defaultStyle = 'clean',
   onSeekTo,
   onUpdateThumbnailTimestamp,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [aspect, setAspect] = useState<AspectPreset>(defaultAspect);
+  const [thumbQuality, setThumbQuality] = useState<ExportQuality>(defaultQuality);
+  const [thumbStyle, setThumbStyle] = useState<ThumbnailStyle>(defaultStyle);
+
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
   const [loadedFrameImg, setLoadedFrameImg] = useState<HTMLImageElement | null>(null);
   const [isLoadingFrame, setIsLoadingFrame] = useState(false);
 
   const [collageAspect, setCollageAspect] = useState<AspectPreset>(defaultAspect);
-  const [collageFormat, setCollageFormat] = useState<CollageFormat>('jpg');
+  const [collageFormat, setCollageFormat] = useState<CollageFormat>('png');
   const [isCreatingCollage, setIsCreatingCollage] = useState(false);
   const [collageError, setCollageError] = useState<string | null>(null);
   const [collageResult, setCollageResult] = useState<{
     collageId: string;
     thumbCount: number;
     aspect: AspectPreset;
+    quality: ExportQuality;
+    style: ThumbnailStyle;
     previewUrl: string;
     jpg: { filename: string; sizeBytes: number; downloadUrl: string };
     png: { filename: string; sizeBytes: number; downloadUrl: string };
@@ -103,8 +164,10 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   useEffect(() => {
     setCollageAspect(defaultAspect);
+    setThumbQuality(defaultQuality);
+    setThumbStyle(defaultStyle);
     setCollageResult(null);
-  }, [defaultAspect, videoId]);
+  }, [defaultAspect, defaultQuality, defaultStyle, videoId]);
 
   const activeThumb = editingId
     ? thumbnails.find((t) => t.id === editingId) || null
@@ -129,20 +192,21 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         setIsLoadingFrame(false);
       }
     };
-    img.src = `/api/videos/${videoId}/frame?t=${activeThumb.timestampSeconds.toFixed(1)}&w=1280`;
+    const previewWidth = thumbQuality === '720p' ? 1280 : 1920;
+    img.src = `/api/videos/${videoId}/frame?t=${activeThumb.timestampSeconds.toFixed(1)}&w=${previewWidth}`;
 
     return () => {
       cancelled = true;
     };
-  }, [videoId, activeThumb?.id, activeThumb?.timestampSeconds]);
+  }, [videoId, activeThumb?.id, activeThumb?.timestampSeconds, thumbQuality]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !activeThumb) return;
-    drawCleanFrameToCanvas(canvas, loadedFrameImg, aspect);
-  }, [activeThumb, aspect, loadedFrameImg]);
+    drawStyledFrameToCanvas(canvas, loadedFrameImg, aspect, thumbStyle);
+  }, [activeThumb, aspect, loadedFrameImg, thumbStyle]);
 
-  const currentCollageSignature = `${collageAspect}:${thumbnails
+  const currentCollageSignature = `${collageAspect}:${thumbQuality}:${thumbStyle}:${thumbnails
     .map((t) => `${t.id}@${t.timestampSeconds}`)
     .join('|')}`;
 
@@ -151,18 +215,40 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       ? collageResult
       : null;
 
+  const getSafeBaseTitle = (thumb: AnalyzedThumbnail) => {
+    const safeTitle =
+      (thumb.label || 'miniatura')
+        .replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, '_')
+        .slice(0, 40) || 'miniatura';
+    return `${safeTitle}_${formatTimecode(thumb.timestampSeconds).replace(/:/g, '-')}`;
+  };
+
+  const getFrameImageDownloadUrl = (
+    thumb: AnalyzedThumbnail,
+    targetAspect: AspectPreset,
+    format: 'png' | 'jpg'
+  ) => {
+    const params = new URLSearchParams({
+      t: thumb.timestampSeconds.toFixed(1),
+      aspect: targetAspect,
+      quality: thumbQuality,
+      style: thumbStyle,
+      format,
+      name: getSafeBaseTitle(thumb),
+    });
+    return `/api/videos/${videoId}/frame-image?${params.toString()}`;
+  };
+
   const getFrameMp4DownloadUrl = (
     thumb: AnalyzedThumbnail,
     targetAspect: AspectPreset
   ) => {
-    const safeTitle =
-      (thumb.label || 'captura')
-        .replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, '_')
-        .slice(0, 40) || 'captura';
     const params = new URLSearchParams({
       t: thumb.timestampSeconds.toFixed(1),
       aspect: targetAspect,
-      name: `${safeTitle}_${formatTimecode(thumb.timestampSeconds).replace(/:/g, '-')}`,
+      quality: thumbQuality,
+      style: thumbStyle,
+      name: getSafeBaseTitle(thumb),
     });
     return `/api/videos/${videoId}/frame-mp4?${params.toString()}`;
   };
@@ -183,6 +269,8 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             label: t.label,
           })),
           aspect: collageAspect,
+          quality: thumbQuality,
+          style: thumbStyle,
         }),
       });
 
@@ -190,6 +278,8 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         collageId?: string;
         thumbCount?: number;
         aspect?: AspectPreset;
+        quality?: ExportQuality;
+        style?: ThumbnailStyle;
         previewUrl?: string;
         jpg?: { filename: string; sizeBytes: number; downloadUrl: string };
         png?: { filename: string; sizeBytes: number; downloadUrl: string };
@@ -212,6 +302,8 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         collageId: data.collageId,
         thumbCount: data.thumbCount || thumbnails.length,
         aspect: data.aspect || collageAspect,
+        quality: data.quality || thumbQuality,
+        style: data.style || thumbStyle,
         previewUrl: data.previewUrl,
         jpg: data.jpg,
         png: data.png,
@@ -251,8 +343,8 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   if (thumbnails.length === 0) {
     return (
-      <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-10 text-center">
-        <ImageIcon className="mx-auto h-8 w-8 text-slate-500" />
+      <div className="rounded-xl border border-white/[0.08] bg-[#0F141B] p-10 text-center">
+        <ImageIcon className="mx-auto h-8 w-8 text-amber-300/70" />
         <h3 className="mt-3 font-display text-base font-semibold text-white">
           Aún no hay capturas del video
         </h3>
@@ -265,30 +357,69 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <span className="text-xs text-slate-400">
-          Capturas HD limpias sacadas del video. Descarga cada captura en MP4 o únelas en un collage en PNG o JPG.
-        </span>
-        <span className="text-xs font-mono tabular-nums text-slate-400">
-          {thumbnails.length} {thumbnails.length === 1 ? 'miniatura' : 'miniaturas'}
-        </span>
+      {/* Style & Quality Control Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.08] bg-[#0F141B] p-4 sm:px-5">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs font-medium text-slate-300">Estilo:</span>
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#0A0E13] p-1">
+            {STYLE_OPTIONS.map((st) => (
+              <button
+                key={st.value}
+                type="button"
+                onClick={() => setThumbStyle(st.value)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  thumbStyle === st.value
+                    ? 'bg-[#1C2531] text-amber-200 border border-amber-300/25'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs font-medium text-slate-300">Calidad:</span>
+          <div className="flex items-center rounded-lg border border-white/10 bg-[#0A0E13] p-1">
+            {QUALITY_OPTIONS.map((q) => (
+              <button
+                key={q.value}
+                type="button"
+                onClick={() => setThumbQuality(q.value)}
+                className={`rounded-md px-2.5 py-1 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
+                  thumbQuality === q.value
+                    ? 'bg-[#1C2531] text-emerald-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {q.label}
+              </button>
+            ))}
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-500">
+            {thumbnails.length} {thumbnails.length === 1 ? 'miniatura' : 'miniaturas'}
+          </span>
+        </div>
       </div>
 
       {/* Collage PNG / JPG Builder Panel */}
       {thumbnails.length >= 2 && (
-        <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-4 sm:px-5">
+        <div className="rounded-xl border border-amber-300/20 bg-[#0F141B] p-4 sm:px-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-0">
               <h3 className="font-display text-sm font-semibold text-white">
-                Unir miniaturas en un collage
+                Unir miniaturas en un collage sin pérdida
               </h3>
               <p className="mt-0.5 text-xs text-slate-400 font-mono tabular-nums">
-                {Math.min(thumbnails.length, 12)} capturas en cuadrícula · Descarga en PNG o JPG
+                {Math.min(thumbnails.length, 12)} capturas · Estilo{' '}
+                {STYLE_OPTIONS.find((s) => s.value === thumbStyle)?.label} ·{' '}
+                {thumbQuality === 'original' ? 'Hasta 4K Original' : thumbQuality}
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
-              <div className="flex items-center rounded-lg border border-white/10 bg-[#090B0F] p-0.5">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#0A0E13] p-0.5">
                 {(['16:9', '9:16', '1:1'] as AspectPreset[]).map((preset) => (
                   <button
                     key={preset}
@@ -297,7 +428,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     disabled={isCreatingCollage}
                     className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
                       collageAspect === preset
-                        ? 'bg-[#1D2534] text-white'
+                        ? 'bg-[#1C2531] text-white'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -306,8 +437,8 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 ))}
               </div>
 
-              <div className="flex items-center rounded-lg border border-white/10 bg-[#090B0F] p-0.5">
-                {(['jpg', 'png'] as CollageFormat[]).map((fmt) => (
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#0A0E13] p-0.5">
+                {(['png', 'jpg'] as CollageFormat[]).map((fmt) => (
                   <button
                     key={fmt}
                     type="button"
@@ -315,7 +446,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     disabled={isCreatingCollage}
                     className={`rounded-md px-2.5 py-1.5 text-xs font-mono uppercase transition-colors whitespace-nowrap shrink-0 ${
                       collageFormat === fmt
-                        ? 'bg-[#1D2534] text-white'
+                        ? 'bg-[#1C2531] text-amber-200'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -328,7 +459,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 type="button"
                 onClick={handleCreateCollage}
                 disabled={isCreatingCollage}
-                className="inline-flex h-9 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-red-700 px-4 text-xs font-medium text-white border border-red-500/30 transition-colors hover:bg-red-600 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {isCreatingCollage ? (
                   <>
@@ -353,39 +484,42 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     Collage listo
                   </span>{' '}
                   · {activeCollageResult.thumbCount} miniaturas ·{' '}
-                  {activeCollageResult.aspect}
+                  {activeCollageResult.aspect} ·{' '}
+                  {activeCollageResult.quality === 'original'
+                    ? '4K Original'
+                    : activeCollageResult.quality}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <a
-                    href={activeCollageResult.jpg.downloadUrl}
-                    download={activeCollageResult.jpg.filename}
-                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      collageFormat === 'jpg'
-                        ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                        : 'border border-white/10 bg-[#171C26] text-slate-200 hover:bg-[#1E2533]'
-                    }`}
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Descargar JPG ({formatBytes(activeCollageResult.jpg.sizeBytes)})</span>
-                  </a>
                   <a
                     href={activeCollageResult.png.downloadUrl}
                     download={activeCollageResult.png.filename}
                     className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       collageFormat === 'png'
-                        ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                        : 'border border-white/10 bg-[#171C26] text-slate-200 hover:bg-[#1E2533]'
+                        ? 'bg-emerald-700 text-white hover:bg-emerald-600'
+                        : 'border border-white/10 bg-[#151B23] text-slate-200 hover:bg-[#1C2430]'
                     }`}
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Descargar PNG ({formatBytes(activeCollageResult.png.sizeBytes)})</span>
+                    <span>PNG sin pérdida ({formatBytes(activeCollageResult.png.sizeBytes)})</span>
+                  </a>
+                  <a
+                    href={activeCollageResult.jpg.downloadUrl}
+                    download={activeCollageResult.jpg.filename}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      collageFormat === 'jpg'
+                        ? 'bg-emerald-700 text-white hover:bg-emerald-600'
+                        : 'border border-white/10 bg-[#151B23] text-slate-200 hover:bg-[#1C2430]'
+                    }`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>JPG máx. ({formatBytes(activeCollageResult.jpg.sizeBytes)})</span>
                   </a>
                   <button
                     type="button"
                     onClick={() => setCollageResult(null)}
                     aria-label="Cerrar vista previa del collage"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#171C26] text-slate-400 transition-colors hover:text-white"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#151B23] text-slate-400 transition-colors hover:text-white"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -397,7 +531,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 src={activeCollageResult.previewUrl}
                 alt="Vista previa del collage de miniaturas"
                 referrerPolicy="no-referrer"
-                className="w-full max-h-96 rounded-lg border border-white/[0.06] bg-[#090B0F] object-contain"
+                className="w-full max-h-96 rounded-lg border border-white/[0.06] bg-[#080B0E] object-contain"
               />
             </div>
           )}
@@ -407,15 +541,15 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       {collageError && (
         <div
           role="alert"
-          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200"
+          className="rounded-lg border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200"
         >
           {collageError}
         </div>
       )}
 
       {activeThumb && (
-        <div className="grid grid-cols-1 gap-6 rounded-xl border border-blue-500/40 bg-[#11151D] p-5 lg:grid-cols-12">
-          <div className="lg:col-span-7 flex flex-col items-center justify-center rounded-lg bg-[#090B0F] p-4 border border-white/[0.06]">
+        <div className="grid grid-cols-1 gap-6 rounded-xl border border-amber-300/35 bg-[#0F141B] p-5 lg:grid-cols-12">
+          <div className="lg:col-span-7 flex flex-col items-center justify-center rounded-lg bg-[#080B0E] p-4 border border-white/[0.08]">
             <div className="relative flex max-h-[420px] w-full items-center justify-center overflow-hidden">
               <canvas
                 ref={canvasRef}
@@ -434,14 +568,14 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(-2)}
-                  className="rounded border border-white/10 bg-[#151A24] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
+                  className="rounded border border-white/10 bg-[#151B23] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
                 >
                   -2s
                 </button>
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(-0.5)}
-                  className="inline-flex items-center rounded border border-white/10 bg-[#151A24] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
+                  className="inline-flex items-center rounded border border-white/10 bg-[#151B23] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
                   0.5s
@@ -452,7 +586,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(0.5)}
-                  className="inline-flex items-center rounded border border-white/10 bg-[#151A24] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
+                  className="inline-flex items-center rounded border border-white/10 bg-[#151B23] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
                 >
                   0.5s
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -460,7 +594,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => nudgeTimestamp(2)}
-                  className="rounded border border-white/10 bg-[#151A24] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
+                  className="rounded border border-white/10 bg-[#151B23] px-2 py-1 text-xs font-mono text-slate-300 hover:text-white"
                 >
                   +2s
                 </button>
@@ -469,7 +603,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               <button
                 type="button"
                 onClick={() => onSeekTo(activeThumb.timestampSeconds)}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-400 hover:text-blue-300"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-300 hover:text-amber-200"
               >
                 <Play className="h-3 w-3" />
                 <span>Ver en el video</span>
@@ -482,7 +616,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h3 className="font-display text-base font-semibold text-white">
-                    Ajustar captura para MP4
+                    Ajustar y exportar miniatura
                   </h3>
                   <p className="mt-1 text-xs text-slate-400 font-mono tabular-nums">
                     <span className="font-sans">{activeThumb.label}</span> ·{' '}
@@ -501,9 +635,9 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                  Recorte de exportación MP4
+                  Recorte de exportación
                 </label>
-                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#090B0F] p-1 border border-white/[0.06]">
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#0A0E13] p-1 border border-white/[0.06]">
                   {(Object.keys(ASPECT_DIMENSIONS) as AspectPreset[]).map((key) => (
                     <button
                       key={key}
@@ -511,7 +645,7 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                       onClick={() => setAspect(key)}
                       className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                         aspect === key
-                          ? 'bg-[#1D2534] text-white'
+                          ? 'bg-[#1C2531] text-white'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -520,37 +654,68 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                   ))}
                 </div>
               </div>
+
+              <div className="rounded-lg border border-white/[0.06] bg-[#0A0E13] px-3.5 py-2.5 text-xs text-slate-400">
+                Estilo activo:{' '}
+                <span className="font-medium text-amber-200">
+                  {STYLE_OPTIONS.find((s) => s.value === thumbStyle)?.label}
+                </span>{' '}
+                · Calidad:{' '}
+                <span className="font-mono text-emerald-300">
+                  {thumbQuality === 'original' ? 'Original sin pérdida' : thumbQuality}
+                </span>
+              </div>
             </div>
 
-            <div className="border-t border-white/[0.06] pt-4">
+            <div className="space-y-2 border-t border-white/[0.06] pt-4">
+              <div className="grid grid-cols-2 gap-2">
+                <a
+                  href={getFrameImageDownloadUrl(activeThumb, aspect, 'png')}
+                  download
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-red-700 px-3 text-xs font-medium text-white border border-red-500/30 transition-colors hover:bg-red-600 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>PNG sin pérdida</span>
+                </a>
+                <a
+                  href={getFrameImageDownloadUrl(activeThumb, aspect, 'jpg')}
+                  download
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-amber-300/25 bg-[#151B23] px-3 text-xs font-medium text-amber-100 transition-colors hover:bg-[#1C2430] whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>JPG máx. calidad</span>
+                </a>
+              </div>
               <a
                 href={getFrameMp4DownloadUrl(activeThumb, aspect)}
                 download
-                className="w-full inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+                className="w-full inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-white/10 bg-[#151B23] px-4 text-xs font-medium text-slate-200 transition-colors hover:bg-[#1C2430] whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>Descargar MP4 ({aspect})</span>
+                <span>Descargar video MP4 ({aspect})</span>
               </a>
             </div>
           </div>
         </div>
       )}
 
-      {/* Clean Video Frame Cards */}
+      {/* Styled Video Frame Cards */}
       <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
         {thumbnails.map((thumb) => {
           const isEditing = editingId === thumb.id;
-          const previewSrc = `/api/videos/${videoId}/frame?t=${thumb.timestampSeconds.toFixed(1)}&w=640`;
+          const previewSrc = `/api/videos/${videoId}/frame?t=${thumb.timestampSeconds.toFixed(1)}&w=640&style=${thumbStyle}`;
+          const pngHref = getFrameImageDownloadUrl(thumb, defaultAspect, 'png');
+          const jpgHref = getFrameImageDownloadUrl(thumb, defaultAspect, 'jpg');
           const mp4Href = getFrameMp4DownloadUrl(thumb, defaultAspect);
 
           return (
             <div
               key={thumb.id}
-              className={`flex flex-col overflow-hidden rounded-xl border bg-[#11151D] transition-colors ${
-                isEditing ? 'border-blue-500' : 'border-white/[0.08]'
+              className={`flex flex-col overflow-hidden rounded-xl border bg-[#0F141B] transition-colors ${
+                isEditing ? 'border-amber-300/60' : 'border-white/[0.08]'
               }`}
             >
-              <div className="relative aspect-video w-full overflow-hidden bg-[#090B0F]">
+              <div className="relative aspect-video w-full overflow-hidden bg-[#080B0E]">
                 {!failedThumbIds[thumb.id] ? (
                   <img
                     src={previewSrc}
@@ -577,37 +742,57 @@ export const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                   </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <a
-                    href={mp4Href}
-                    download
-                    className="flex-1 inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-blue-600 px-3 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Descargar MP4</span>
-                  </a>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <a
+                      href={pngHref}
+                      download
+                      className="inline-flex h-8 items-center justify-center gap-1 rounded-md bg-red-700 px-2 text-xs font-medium text-white border border-red-500/30 transition-colors hover:bg-red-600 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>PNG</span>
+                    </a>
+                    <a
+                      href={jpgHref}
+                      download
+                      className="inline-flex h-8 items-center justify-center gap-1 rounded-md border border-amber-300/25 bg-[#151B23] px-2 text-xs font-medium text-amber-100 transition-colors hover:bg-[#1C2430] whitespace-nowrap shrink-0"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>JPG</span>
+                    </a>
+                    <a
+                      href={mp4Href}
+                      download
+                      className="inline-flex h-8 items-center justify-center gap-1 rounded-md border border-white/10 bg-[#151B23] px-2 text-xs font-medium text-slate-200 transition-colors hover:bg-[#1C2430] whitespace-nowrap shrink-0"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>MP4</span>
+                    </a>
+                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingId(thumb.id);
-                      setAspect(defaultAspect);
-                    }}
-                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-white/10 bg-[#171C26] px-2.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" />
-                    <span>Ajustar</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(thumb.id);
+                        setAspect(defaultAspect);
+                      }}
+                      className="flex-1 inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-white/10 bg-[#0A0E13] px-2.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#161D27] whitespace-nowrap shrink-0"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5 text-amber-300" />
+                      <span>Ajustar recorte</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => onSeekTo(thumb.timestampSeconds)}
-                    aria-label="Ver en el video"
-                    title="Ver en el video"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#171C26] text-slate-300 transition-colors hover:text-white shrink-0"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => onSeekTo(thumb.timestampSeconds)}
+                      aria-label="Ver en el video"
+                      title="Ver en el video"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#0A0E13] text-slate-300 transition-colors hover:text-white shrink-0"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

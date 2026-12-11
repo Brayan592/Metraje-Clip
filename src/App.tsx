@@ -11,7 +11,9 @@ import type {
   AnalyzeRequest,
   AnalyzedClip,
   AnalyzedThumbnail,
+  ExportQuality,
   JobStage,
+  ThumbnailStyle,
   VideoMetadata,
 } from './types/studio';
 import {
@@ -38,6 +40,9 @@ const DEFAULT_OPTIONS: AnalyzeRequest = {
   clipCount: 6,
   clipDurationSeconds: 30,
   thumbnailCount: 6,
+  clipQuality: 'original',
+  thumbnailQuality: 'original',
+  thumbnailStyle: 'clean',
 };
 
 const STAGE_ORDER: Array<{ key: JobStage; label: string }> = [
@@ -45,7 +50,7 @@ const STAGE_ORDER: Array<{ key: JobStage; label: string }> = [
   { key: 'preparing', label: 'Preparando metraje' },
   { key: 'processing_gemini', label: 'Procesando audio e imagen' },
   { key: 'analyzing', label: 'Eligiendo momentos' },
-  { key: 'rendering_clips', label: 'Generando clips MP4' },
+  { key: 'rendering_clips', label: 'Extrayendo vistas previas' },
 ];
 
 export default function App() {
@@ -82,7 +87,7 @@ export default function App() {
     };
   }, [localVideoUrl]);
 
-  // Poll backend status while automatic pipeline is running
+  // Poll backend status rapidly while automatic pipeline is running
   useEffect(() => {
     if (!videoMeta) return;
     const isRunning = [
@@ -130,6 +135,46 @@ export default function App() {
 
     return () => window.clearInterval(timer);
   }, [videoMeta, activeClip]);
+
+  // Quiet background sync while MP4 clips finish pre-rendering in background
+  const hasPendingBackgroundClips =
+    videoMeta?.stage === 'completed' &&
+    clips.some((c) => !c.ready && !c.id.startsWith('manual-'));
+
+  useEffect(() => {
+    if (!videoMeta || !hasPendingBackgroundClips) return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/videos/${videoMeta.videoId}/status`);
+        if (!res.ok) return;
+        const latest = (await res.json()) as VideoMetadata;
+        setVideoMeta(latest);
+
+        if (latest.analysis) {
+          setClips((prev) => {
+            const manual = prev.filter((c) => c.id.startsWith('manual-'));
+            const prevById = new Map(prev.map((c) => [c.id, c]));
+            const merged = latest.analysis!.clips.map((serverClip) => {
+              const localClip = prevById.get(serverClip.id);
+              return localClip
+                ? {
+                    ...serverClip,
+                    startSeconds: localClip.startSeconds,
+                    endSeconds: localClip.endSeconds,
+                  }
+                : serverClip;
+            });
+            return [...manual, ...merged];
+          });
+        }
+      } catch {
+        // Ignore transient polling blip
+      }
+    }, 1200);
+
+    return () => window.clearInterval(timer);
+  }, [videoMeta?.videoId, hasPendingBackgroundClips]);
 
   const startAnalysis = useCallback(
     async (videoId: string, options: AnalyzeRequest) => {
@@ -222,7 +267,6 @@ export default function App() {
         createdAt: Date.now(),
       });
 
-      // Build chunk offset queue & upload 3 chunks concurrently
       const chunkRanges: Array<{ start: number; end: number }> = [];
       for (let pos = 0; pos < file.size; pos += CHUNK_SIZE_BYTES) {
         chunkRanges.push({
@@ -432,7 +476,30 @@ export default function App() {
     : -1;
 
   return (
-    <div className="min-h-screen bg-[#090B0F] text-slate-100 flex flex-col">
+    <div className="relative min-h-screen bg-[#080B0E] text-slate-100 flex flex-col overflow-x-hidden">
+      {/* Warm seasonal atmospheric backdrop & subtle snowfall */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-0 bg-[radial-gradient(ellipse_at_top,_rgba(185,28,28,0.12),transparent_55%),radial-gradient(ellipse_at_82%_0%,_rgba(212,175,55,0.08),transparent_42%),radial-gradient(ellipse_at_15%_100%,_rgba(21,128,61,0.06),transparent_45%)]"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+      >
+        <span className="metraje-flake metraje-flake-1" />
+        <span className="metraje-flake metraje-flake-2" />
+        <span className="metraje-flake metraje-flake-3" />
+        <span className="metraje-flake metraje-flake-4" />
+        <span className="metraje-flake metraje-flake-5" />
+        <span className="metraje-flake metraje-flake-6" />
+        <span className="metraje-flake metraje-flake-7" />
+        <span className="metraje-flake metraje-flake-8" />
+        <span className="metraje-flake metraje-flake-9" />
+        <span className="metraje-flake metraje-flake-10" />
+        <span className="metraje-flake metraje-flake-11" />
+        <span className="metraje-flake metraje-flake-12" />
+      </div>
+
       <input
         ref={headerFileInputRef}
         type="file"
@@ -446,7 +513,7 @@ export default function App() {
       />
 
       {/* Top Bar Contract (3 zones) */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#090B0F]/95 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-amber-300/15 bg-[#080B0E]/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
           <a
             href="#estudio"
@@ -454,37 +521,53 @@ export default function App() {
               e.preventDefault();
               handleNavClick('studio');
             }}
-            className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
           >
-            Metraje
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+              className="text-amber-300 shrink-0"
+            >
+              <path
+                d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z"
+                fill="currentColor"
+              />
+            </svg>
+            <span>Metraje</span>
+            <span className="hidden sm:inline font-mono text-[10px] font-medium uppercase tracking-[0.16em] text-amber-300/80 border-l border-white/15 pl-2.5">
+              Navidad
+            </span>
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
             <button
               type="button"
               onClick={() => handleNavClick('studio')}
-              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
             >
               Estudio
             </button>
             <button
               type="button"
               onClick={() => handleNavClick('clips')}
-              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
             >
               Clips
             </button>
             <button
               type="button"
               onClick={() => handleNavClick('thumbnails')}
-              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
             >
               Capturas
             </button>
             <button
               type="button"
               onClick={() => handleNavClick('chapters')}
-              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+              className="hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
             >
               Capítulos
             </button>
@@ -500,7 +583,7 @@ export default function App() {
                   headerFileInputRef.current?.click();
                 }
               }}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+              className="rounded-lg bg-red-700 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-red-600 border border-red-500/30 whitespace-nowrap shrink-0"
             >
               {videoMeta ? 'Nuevo video' : 'Subir video'}
             </button>
@@ -509,7 +592,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1" ref={workspaceSectionRef}>
+      <main className="relative z-10 flex-1" ref={workspaceSectionRef}>
         {!videoMeta ? (
           <VideoUploadZone
             onFileSelected={handleFileSelected}
@@ -519,6 +602,8 @@ export default function App() {
             initialClipCount={analysisOptions.clipCount}
             initialClipDurationSeconds={analysisOptions.clipDurationSeconds}
             initialThumbnailCount={analysisOptions.thumbnailCount}
+            initialQuality={analysisOptions.clipQuality}
+            initialThumbnailStyle={analysisOptions.thumbnailStyle}
           />
         ) : (
           <div className="mx-auto max-w-7xl px-6 py-8 space-y-8">
@@ -544,9 +629,9 @@ export default function App() {
                   type="button"
                   onClick={() => setShowReanalyzeDrawer((v) => !v)}
                   disabled={Boolean(isProcessing)}
-                  className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/10 bg-[#11151D] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#181E29] disabled:opacity-40 whitespace-nowrap shrink-0"
+                  className="inline-flex h-9 items-center gap-2 rounded-lg border border-amber-300/20 bg-[#0F141B] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:border-amber-300/40 hover:bg-[#161D27] disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-amber-300" />
                   <span>Regenerar con otro enfoque</span>
                 </button>
               </div>
@@ -554,7 +639,7 @@ export default function App() {
 
             {/* Optional Re-analyze Config Panel */}
             {showReanalyzeDrawer && (
-              <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-5">
+              <div className="rounded-xl border border-amber-300/20 bg-[#0F141B] p-5">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-12 lg:items-end">
                   <div className="lg:col-span-3">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
@@ -570,7 +655,7 @@ export default function App() {
                         }))
                       }
                       placeholder="Ej. Momentos graciosos, claves..."
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-amber-400/60 focus:outline-none"
                     />
                   </div>
                   <div className="lg:col-span-2">
@@ -585,7 +670,7 @@ export default function App() {
                           mode: e.target.value as AnalysisMode,
                         }))
                       }
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white focus:border-amber-400/60 focus:outline-none"
                     >
                       <option value="both">Ambas</option>
                       <option value="clips">Solo Clips</option>
@@ -604,13 +689,56 @@ export default function App() {
                           clipFormat: e.target.value as 'original' | 'vertical',
                         }))
                       }
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white focus:border-amber-400/60 focus:outline-none"
                     >
                       <option value="original">16:9 Horizontal</option>
                       <option value="vertical">9:16 Vertical</option>
                     </select>
                   </div>
-                  <div className="lg:col-span-1">
+                  <div className="lg:col-span-2">
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                      Calidad
+                    </label>
+                    <select
+                      value={analysisOptions.clipQuality}
+                      onChange={(e) => {
+                        const q = e.target.value as ExportQuality;
+                        setAnalysisOptions((prev) => ({
+                          ...prev,
+                          clipQuality: q,
+                          thumbnailQuality: q,
+                        }));
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white focus:border-amber-400/60 focus:outline-none"
+                    >
+                      <option value="original">Original (Máx.)</option>
+                      <option value="1080p">1080p Full HD</option>
+                      <option value="720p">720p Rápido</option>
+                    </select>
+                  </div>
+                  <div className="lg:col-span-3">
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                      Estilo de miniaturas
+                    </label>
+                    <select
+                      value={analysisOptions.thumbnailStyle}
+                      onChange={(e) =>
+                        setAnalysisOptions((prev) => ({
+                          ...prev,
+                          thumbnailStyle: e.target.value as ThumbnailStyle,
+                        }))
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white focus:border-amber-400/60 focus:outline-none"
+                    >
+                      <option value="clean">Natural (Sin filtro)</option>
+                      <option value="editorial">Editorial nítido</option>
+                      <option value="cinematic">Cine cálido</option>
+                      <option value="festive">Navideño dorado</option>
+                      <option value="vibrant">Vibrante saturado</option>
+                      <option value="monochrome">Blanco y negro</option>
+                    </select>
+                  </div>
+                  <div className="lg:col-span-2">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300">
                       Clips
                     </label>
@@ -627,12 +755,12 @@ export default function App() {
                         );
                         setAnalysisOptions((prev) => ({ ...prev, clipCount: val }));
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-amber-400/60 focus:outline-none"
                     />
                   </div>
-                  <div className="lg:col-span-1">
+                  <div className="lg:col-span-2">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300 whitespace-nowrap">
-                      Dur. (s)
+                      Duración clip (s)
                     </label>
                     <input
                       type="number"
@@ -650,12 +778,12 @@ export default function App() {
                           clipDurationSeconds: val,
                         }));
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-amber-400/60 focus:outline-none"
                     />
                   </div>
-                  <div className="lg:col-span-1">
+                  <div className="lg:col-span-2">
                     <label className="mb-1.5 block text-xs font-medium text-slate-300 whitespace-nowrap">
-                      Miniat.
+                      Miniaturas
                     </label>
                     <input
                       type="number"
@@ -673,20 +801,20 @@ export default function App() {
                           thumbnailCount: val,
                         }));
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#090B0F] px-2.5 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-blue-500 focus:outline-none"
+                      className="w-full rounded-lg border border-white/10 bg-[#0A0E13] px-3 py-2 text-sm text-white font-mono tabular-nums disabled:opacity-40 focus:border-amber-400/60 focus:outline-none"
                     />
                   </div>
-                  <div className="sm:col-span-2 lg:col-span-2 flex gap-2">
+                  <div className="sm:col-span-2 lg:col-span-6 flex justify-end">
                     <button
                       type="button"
                       onClick={() => {
                         setShowReanalyzeDrawer(false);
                         void startAnalysis(videoMeta.videoId, analysisOptions);
                       }}
-                      className="flex-1 inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
+                      className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-red-700 px-6 text-xs font-medium text-white transition-colors hover:bg-red-600 border border-red-500/30 whitespace-nowrap shrink-0"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      <span>Regenerar</span>
+                      <span>Regenerar ahora</span>
                     </button>
                   </div>
                 </div>
@@ -695,10 +823,10 @@ export default function App() {
 
             {/* Automatic Pipeline Status Banner */}
             {isProcessing && (
-              <div className="rounded-xl border border-blue-500/30 bg-[#11151D] p-5">
+              <div className="rounded-xl border border-amber-300/25 bg-[#0F141B] p-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
-                    <Loader2 className="h-5 w-5 animate-spin text-blue-400 shrink-0" />
+                    <Loader2 className="h-5 w-5 animate-spin text-amber-300 shrink-0" />
                     <div>
                       <div className="text-sm font-medium text-white">
                         {videoMeta.stageMessage}
@@ -706,19 +834,17 @@ export default function App() {
                       <div className="mt-0.5 text-xs text-slate-400">
                         {videoMeta.stage === 'uploading'
                           ? `${formatBytes(uploadedBytes)} de ${formatBytes(videoMeta.sizeBytes)} (${uploadPercent}%)`
-                          : videoMeta.stage === 'rendering_clips'
-                          ? 'Los clips y capturas del video ya empiezan a aparecer abajo listos para descargar.'
-                          : 'Todo es automático. En cuanto esté listo podrás descargar cada clip y captura.'}
+                          : 'Modo ultrarrápido activo: entrarás al estudio sin perder calidad original.'}
                       </div>
                     </div>
                   </div>
                 </div>
 
                 {videoMeta.stage === 'uploading' && (
-                  <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-[#1C2331]">
+                  <div className="mt-4 h-1.5 w-full overflow-hidden rounded-md bg-[#1A212B]">
                     <div
                       style={{ width: `${uploadPercent}%` }}
-                      className="h-full bg-blue-500 transition-all duration-150"
+                      className="h-full bg-gradient-to-r from-red-600 to-amber-300 transition-all duration-150"
                     />
                   </div>
                 )}
@@ -732,7 +858,7 @@ export default function App() {
                         key={st.key}
                         className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs ${
                           active
-                            ? 'bg-blue-500/15 text-blue-200 font-medium'
+                            ? 'bg-red-600/15 text-amber-200 font-medium border border-red-500/25'
                             : done
                             ? 'text-emerald-400'
                             : 'text-slate-500'
@@ -758,14 +884,16 @@ export default function App() {
                   <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
                   <span>
                     {clips.length > 0 && thumbnails.length > 0
-                      ? `Listo: generamos automáticamente ${clips.length} clips MP4 y ${thumbnails.length} miniaturas listas para descargar o unir en collage.`
+                      ? `Listo: extrajimos ${clips.length} clips MP4 y ${thumbnails.length} miniaturas en máxima calidad.`
                       : clips.length > 0
-                      ? `Listo: generamos automáticamente ${clips.length} clips listos para descargar o unir en 1 MP4.`
-                      : `Listo: extrajimos ${thumbnails.length} miniaturas listas para descargar o unir en collage PNG o JPG.`}
+                      ? `Listo: extrajimos ${clips.length} clips listos para descargar o unir en 1 MP4.`
+                      : `Listo: extrajimos ${thumbnails.length} miniaturas listas en PNG, JPG, MP4 o collage.`}
                   </span>
                 </div>
-                <span className="text-xs text-slate-400">
-                  Clips MP4 · Collages PNG o JPG
+                <span className="font-mono text-xs text-amber-200/80">
+                  {hasPendingBackgroundClips
+                    ? 'Preparando MP4 en segundo plano...'
+                    : 'Calidad sin pérdida lista'}
                 </span>
               </div>
             )}
@@ -774,7 +902,7 @@ export default function App() {
             {(videoMeta.stage === 'error' || globalError) && (
               <div
                 role="alert"
-                className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-200"
+                className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-red-500/35 bg-red-500/10 p-4 text-sm text-red-200"
               >
                 <div className="flex items-start gap-3">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
@@ -784,7 +912,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => startAnalysis(videoMeta.videoId, analysisOptions)}
-                    className="rounded-lg border border-red-400/30 bg-red-500/20 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-red-500/30 whitespace-nowrap shrink-0"
+                    className="rounded-lg border border-red-400/35 bg-red-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-red-600 whitespace-nowrap shrink-0"
                   >
                     Reintentar
                   </button>
@@ -792,16 +920,16 @@ export default function App() {
               </div>
             )}
 
-            {/* Results Tabs FIRST when clips/thumbnails exist, or right below player */}
+            {/* Results Tabs */}
             <div ref={resultsSectionRef} className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-3">
-                <div className="flex items-center gap-1 rounded-lg bg-[#11151D] p-1 border border-white/[0.06]">
+                <div className="flex items-center gap-1 rounded-lg bg-[#0F141B] p-1 border border-white/[0.08]">
                   <button
                     type="button"
                     onClick={() => setActiveTab('clips')}
                     className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       activeTab === 'clips'
-                        ? 'bg-[#1D2534] text-white'
+                        ? 'bg-[#1C2531] text-amber-200 border border-amber-300/25'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -812,18 +940,18 @@ export default function App() {
                     onClick={() => setActiveTab('thumbnails')}
                     className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       activeTab === 'thumbnails'
-                        ? 'bg-[#1D2534] text-white'
+                        ? 'bg-[#1C2531] text-amber-200 border border-amber-300/25'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Capturas ({thumbnails.length})
+                    Miniaturas ({thumbnails.length})
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('chapters')}
                     className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       activeTab === 'chapters'
-                        ? 'bg-[#1D2534] text-white'
+                        ? 'bg-[#1C2531] text-amber-200 border border-amber-300/25'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -845,7 +973,11 @@ export default function App() {
                   clips={clips}
                   activeClipId={activeClip?.id || null}
                   defaultFormat={analysisOptions.clipFormat}
-                  isRenderingClips={videoMeta.stage === 'rendering_clips'}
+                  defaultQuality={analysisOptions.clipQuality}
+                  isRenderingClips={
+                    videoMeta.stage === 'rendering_clips' ||
+                    Boolean(hasPendingBackgroundClips)
+                  }
                   onPlayClip={handlePlayClip}
                   onUpdateClipRange={handleUpdateClipRange}
                 />
@@ -859,6 +991,8 @@ export default function App() {
                   defaultAspect={
                     analysisOptions.clipFormat === 'vertical' ? '9:16' : '16:9'
                   }
+                  defaultQuality={analysisOptions.thumbnailQuality}
+                  defaultStyle={analysisOptions.thumbnailStyle}
                   onSeekTo={handleSeekTo}
                   onUpdateThumbnailTimestamp={handleUpdateThumbnailTimestamp}
                 />
@@ -894,8 +1028,8 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-white/[0.06] py-6 text-center text-xs text-slate-500">
-        Metraje · Clips MP4 y capturas automáticas hasta 50 minutos
+      <footer className="relative z-10 border-t border-white/[0.06] py-6 text-center text-xs text-slate-500">
+        Metraje · Edición Navideña · Clips y miniaturas sin pérdida de calidad hasta 50 minutos
       </footer>
     </div>
   );

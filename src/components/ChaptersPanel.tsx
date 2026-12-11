@@ -34,7 +34,7 @@ export const ChaptersPanel: React.FC<ChaptersPanelProps> = ({
   return (
     <div className="space-y-6">
       {/* Executive Summary */}
-      <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-5">
+      <div className="rounded-xl border border-white/[0.08] bg-[#0F141B] p-5">
         <h3 className="font-display text-base font-semibold text-white">
           Resumen del metraje
         </h3>
@@ -45,7 +45,7 @@ export const ChaptersPanel: React.FC<ChaptersPanelProps> = ({
             {topics.map((topic, i) => (
               <React.Fragment key={topic}>
                 {i > 0 && <span aria-hidden="true" className="text-slate-600">·</span>}
-                <span className="text-slate-300">{topic}</span>
+                <span className="text-amber-200/90">{topic}</span>
               </React.Fragment>
             ))}
           </div>
@@ -53,7 +53,7 @@ export const ChaptersPanel: React.FC<ChaptersPanelProps> = ({
       </div>
 
       {/* Chapters Table */}
-      <div className="rounded-xl border border-white/[0.08] bg-[#11151D] overflow-hidden">
+      <div className="rounded-xl border border-white/[0.08] bg-[#0F141B] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] px-5 py-4">
           <div>
             <h3 className="font-display text-base font-semibold text-white">
@@ -67,7 +67,7 @@ export const ChaptersPanel: React.FC<ChaptersPanelProps> = ({
             <button
               type="button"
               onClick={handleCopyYoutubeChapters}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#171C26] px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#151B23] px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-[#1C2430] whitespace-nowrap shrink-0"
             >
               {copied ? (
                 <>
@@ -92,7 +92,7 @@ export const ChaptersPanel: React.FC<ChaptersPanelProps> = ({
               onClick={() => onSeekTo(chapter.startSeconds)}
               className="flex w-full items-start gap-4 px-5 py-3.5 text-left transition-colors hover:bg-white/[0.03]"
             >
-              <span className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-xs text-blue-400 shrink-0">
+              <span className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-xs text-amber-300 shrink-0">
                 <Play className="h-3 w-3" />
                 {formatTimecode(chapter.startSeconds)}
               </span>

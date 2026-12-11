@@ -79,7 +79,11 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
-      if (activeClip && (v.currentTime < activeClip.startSeconds || v.currentTime >= activeClip.endSeconds)) {
+      if (
+        activeClip &&
+        (v.currentTime < activeClip.startSeconds ||
+          v.currentTime >= activeClip.endSeconds)
+      ) {
         v.currentTime = activeClip.startSeconds;
       }
       v.play().catch(() => {});
@@ -111,7 +115,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
   const progressPct = Math.min(100, (currentTime / safeDuration) * 100);
 
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-[#11151D] overflow-hidden">
+    <div className="rounded-xl border border-white/[0.08] bg-[#0F141B] overflow-hidden">
       {/* Video Viewport */}
       <div className="relative aspect-video w-full bg-black flex items-center justify-center">
         {videoUrl && !videoPlaybackError ? (
@@ -144,10 +148,10 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
 
         {/* Active clip subtle overlay indicator */}
         {activeClip && (
-          <div className="pointer-events-none absolute left-4 top-4 rounded-md bg-black/75 px-3 py-1.5 text-xs text-slate-100 backdrop-blur-sm border border-white/10">
+          <div className="pointer-events-none absolute left-4 top-4 rounded-md bg-black/75 px-3 py-1.5 text-xs text-slate-100 backdrop-blur-sm border border-amber-300/25">
             <span className="font-medium">{activeClip.title}</span>
             <span className="mx-2 text-slate-500">·</span>
-            <span className="font-mono text-slate-300">
+            <span className="font-mono text-amber-200">
               {formatTimecode(activeClip.startSeconds)} – {formatTimecode(activeClip.endSeconds)}
             </span>
           </div>
@@ -155,7 +159,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
       </div>
 
       {/* Interactive Timeline with Clip Segments & Thumbnail Markers */}
-      <div className="border-t border-white/[0.08] bg-[#0D1017] px-4 pt-4 pb-3">
+      <div className="border-t border-white/[0.08] bg-[#0A0E13] px-4 pt-4 pb-3">
         <div
           onClick={handleTimelineClick}
           role="slider"
@@ -164,7 +168,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
           aria-valuemax={Math.round(safeDuration)}
           aria-valuenow={Math.round(currentTime)}
           tabIndex={0}
-          className="relative h-7 cursor-pointer select-none rounded-md bg-[#171D28] border border-white/[0.06]"
+          className="relative h-7 cursor-pointer select-none rounded-md bg-[#161D27] border border-white/[0.06]"
         >
           {/* Detected Clip Segments */}
           {clips.map((clip) => {
@@ -186,8 +190,8 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
                 style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                 className={`absolute top-1.5 bottom-1.5 rounded-sm transition-colors ${
                   isSelected
-                    ? 'bg-blue-500 ring-1 ring-blue-300'
-                    : 'bg-blue-500/40 hover:bg-blue-500/70'
+                    ? 'bg-red-600 ring-1 ring-amber-300'
+                    : 'bg-red-600/40 hover:bg-red-600/70'
                 }`}
               />
             );
@@ -197,7 +201,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
           {markIn !== null && (
             <div
               style={{ left: `${(markIn / safeDuration) * 100}%` }}
-              className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-amber-400"
+              className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-amber-300"
             />
           )}
           {markOut !== null && (
@@ -215,7 +219,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
                 key={thumb.id}
                 title={`Captura: ${thumb.label} (${formatTimecode(thumb.timestampSeconds)})`}
                 style={{ left: `${leftPct}%` }}
-                className="pointer-events-none absolute -top-1 h-2 w-2 -translate-x-1/2 rotate-45 bg-amber-400"
+                className="pointer-events-none absolute -top-1 h-2 w-2 -translate-x-1/2 rotate-45 bg-amber-300"
               />
             );
           })}
@@ -225,7 +229,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
             style={{ left: `${progressPct}%` }}
             className="pointer-events-none absolute -top-1 -bottom-1 w-0.5 bg-white shadow-sm"
           >
-            <div className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-full bg-white" />
+            <div className="absolute -top-1 -left-1 h-2.5 w-2.5 rounded-sm bg-white" />
           </div>
         </div>
 
@@ -246,7 +250,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
               type="button"
               onClick={() => setIsMuted((m) => !m)}
               aria-label={isMuted ? 'Activar sonido' : 'Silenciar'}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#151A24] text-slate-300 transition-colors hover:text-white"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#151B23] text-slate-300 transition-colors hover:text-white"
             >
               {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </button>
@@ -262,7 +266,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
                 onClick={() => setLoopActiveClip((v) => !v)}
                 className={`ml-2 inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   loopActiveClip
-                    ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                    ? 'border-amber-300/35 bg-amber-300/10 text-amber-200'
                     : 'border-white/10 bg-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -277,13 +281,13 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
             <button
               type="button"
               onClick={() => onCaptureThumbnailAt(Number(currentTime.toFixed(1)))}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#151A24] px-3 text-xs font-medium text-slate-200 transition-colors hover:border-white/20 hover:bg-[#1B2230] whitespace-nowrap shrink-0"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/10 bg-[#151B23] px-3 text-xs font-medium text-slate-200 transition-colors hover:border-amber-300/35 hover:bg-[#1C2430] whitespace-nowrap shrink-0"
             >
-              <Camera className="h-3.5 w-3.5 text-amber-400" />
+              <Camera className="h-3.5 w-3.5 text-amber-300" />
               <span>Capturar fotograma</span>
             </button>
 
-            <div className="flex items-center gap-1 rounded-md border border-white/10 bg-[#151A24] p-0.5">
+            <div className="flex items-center gap-1 rounded-md border border-white/10 bg-[#151B23] p-0.5">
               <button
                 type="button"
                 onClick={() => setMarkIn(currentTime)}
@@ -302,7 +306,7 @@ export const StudioPlayer: React.FC<StudioPlayerProps> = ({
                 <button
                   type="button"
                   onClick={handleSaveManualClip}
-                  className="inline-flex items-center gap-1 rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-500 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded bg-red-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-600 whitespace-nowrap shrink-0"
                 >
                   <Scissors className="h-3 w-3" />
                   <span>Añadir clip</span>

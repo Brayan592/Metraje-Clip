@@ -12,7 +12,7 @@ import {
   Layers,
   X,
 } from 'lucide-react';
-import type { AnalyzedClip, ClipFormat } from '../types/studio';
+import type { AnalyzedClip, ClipFormat, ExportQuality } from '../types/studio';
 import { formatBytes, formatTimecode } from '../utils/format';
 
 interface ClipsPanelProps {
@@ -21,10 +21,17 @@ interface ClipsPanelProps {
   clips: AnalyzedClip[];
   activeClipId: string | null;
   defaultFormat: ClipFormat;
+  defaultQuality: ExportQuality;
   isRenderingClips: boolean;
   onPlayClip: (clip: AnalyzedClip) => void;
   onUpdateClipRange: (clipId: string, startSeconds: number, endSeconds: number) => void;
 }
+
+const QUALITY_LABELS: Array<{ value: ExportQuality; label: string }> = [
+  { value: 'original', label: 'Original' },
+  { value: '1080p', label: '1080p' },
+  { value: '720p', label: '720p' },
+];
 
 export const ClipsPanel: React.FC<ClipsPanelProps> = ({
   videoId,
@@ -32,18 +39,21 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
   clips,
   activeClipId,
   defaultFormat,
+  defaultQuality,
   isRenderingClips,
   onPlayClip,
   onUpdateClipRange,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('Todos');
   const [exportFormats, setExportFormats] = useState<Record<string, ClipFormat>>({});
+  const [exportQualities, setExportQualities] = useState<Record<string, ExportQuality>>({});
   const [expandedEditorIds, setExpandedEditorIds] = useState<Record<string, boolean>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [mergeFormat, setMergeFormat] = useState<ClipFormat>(defaultFormat);
+  const [mergeQuality, setMergeQuality] = useState<ExportQuality>(defaultQuality);
   const [isMerging, setIsMerging] = useState(false);
   const [isDownloadingMerged, setIsDownloadingMerged] = useState(false);
   const [mergeProgressMessage, setMergeProgressMessage] = useState<string | null>(null);
@@ -58,9 +68,10 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
 
   useEffect(() => {
     setMergeFormat(defaultFormat);
+    setMergeQuality(defaultQuality);
     setMergedResult(null);
     setMergeProgressMessage(null);
-  }, [defaultFormat, videoId]);
+  }, [defaultFormat, defaultQuality, videoId]);
 
   const [mergedResult, setMergedResult] = useState<{
     mergeId: string;
@@ -69,6 +80,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
     clipCount: number;
     totalDurationSeconds: number;
     format: ClipFormat;
+    quality: ExportQuality;
     previewUrl: string;
     downloadUrl: string;
     signature: string;
@@ -89,7 +101,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
     0
   );
 
-  const currentMergeSignature = `${selectedCategory}:${mergeFormat}:${visibleClips
+  const currentMergeSignature = `${selectedCategory}:${mergeFormat}:${mergeQuality}:${visibleClips
     .map((c) => `${c.id}@${c.startSeconds}-${c.endSeconds}`)
     .join('|')}`;
 
@@ -100,6 +112,9 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
 
   const getClipFormat = (clip: AnalyzedClip): ClipFormat =>
     exportFormats[clip.id] || clip.renderedFormat || defaultFormat;
+
+  const getClipQuality = (clip: AnalyzedClip): ExportQuality =>
+    exportQualities[clip.id] || clip.renderedQuality || defaultQuality;
 
   const downloadVerifiedMp4 = async (url: string, filename: string) => {
     if (isMountedRef.current) setIsDownloadingMerged(true);
@@ -155,6 +170,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
             title: c.title,
           })),
           format: mergeFormat,
+          quality: mergeQuality,
           sortOrder: 'chronological',
         }),
       });
@@ -168,6 +184,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
         clipCount?: number;
         totalDurationSeconds?: number;
         format?: ClipFormat;
+        quality?: ExportQuality;
         previewUrl?: string;
         downloadUrl?: string;
         error?: string;
@@ -240,6 +257,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
         clipCount: finalData.clipCount || visibleClips.length,
         totalDurationSeconds: finalData.totalDurationSeconds || totalVisibleSeconds,
         format: finalData.format || mergeFormat,
+        quality: finalData.quality || mergeQuality,
         previewUrl: finalData.previewUrl,
         downloadUrl: finalData.downloadUrl,
         signature: currentMergeSignature,
@@ -267,6 +285,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
     setDownloadingId(clip.id);
     setExportError(null);
     const format = getClipFormat(clip);
+    const quality = getClipQuality(clip);
 
     try {
       const isManual = clip.id.startsWith('manual-');
@@ -280,12 +299,14 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
             startSeconds: clip.startSeconds,
             endSeconds: clip.endSeconds,
             format,
+            quality,
             title: clip.title,
           }),
         });
       } else {
         const params = new URLSearchParams({
           format,
+          quality,
           start: String(clip.startSeconds),
           end: String(clip.endSeconds),
         });
@@ -300,16 +321,19 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       }
 
       const blob = await response.blob();
+      if (blob.size < 1024) {
+        throw new Error('El clip MP4 recibido está incompleto.');
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       const safeName =
         clip.title.replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]+/g, '_').slice(0, 48) || 'clip';
-      a.download = `${safeName}_${format === 'vertical' ? '9x16' : '16x9'}.mp4`;
+      a.download = `${safeName}_${format === 'vertical' ? '9x16' : '16x9'}_${quality}.mp4`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (err) {
       setExportError(
         err instanceof Error ? err.message : 'Error al descargar el clip.'
@@ -353,8 +377,8 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
 
   if (clips.length === 0) {
     return (
-      <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-10 text-center">
-        <Film className="mx-auto h-8 w-8 text-slate-500" />
+      <div className="rounded-xl border border-white/[0.08] bg-[#0F141B] p-10 text-center">
+        <Film className="mx-auto h-8 w-8 text-amber-300/70" />
         <h3 className="mt-3 font-display text-base font-semibold text-white">
           Aún no hay clips generados
         </h3>
@@ -369,7 +393,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
     <div className="space-y-5">
       {/* Top Action & Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-white/[0.06] bg-[#11151D] p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0F141B] p-1">
           {categories.map((cat) => (
             <button
               key={cat}
@@ -377,7 +401,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
               onClick={() => setSelectedCategory(cat)}
               className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 selectedCategory === cat
-                  ? 'bg-[#1D2534] text-white'
+                  ? 'bg-[#1C2531] text-amber-200'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -392,7 +416,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       </div>
 
       {visibleClips.length >= 2 && (
-        <div className="rounded-xl border border-white/[0.08] bg-[#11151D] p-4 sm:px-5">
+        <div className="rounded-xl border border-amber-300/20 bg-[#0F141B] p-4 sm:px-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-0">
               <h3 className="font-display text-sm font-semibold text-white">
@@ -404,15 +428,15 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
-              <div className="flex items-center rounded-lg border border-white/10 bg-[#090B0F] p-0.5">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#0A0E13] p-0.5">
                 <button
                   type="button"
                   onClick={() => setMergeFormat('original')}
                   disabled={isMerging}
                   className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
                     mergeFormat === 'original'
-                      ? 'bg-[#1D2534] text-white'
+                      ? 'bg-[#1C2531] text-white'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
@@ -424,7 +448,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                   disabled={isMerging}
                   className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
                     mergeFormat === 'vertical'
-                      ? 'bg-[#1D2534] text-white'
+                      ? 'bg-[#1C2531] text-white'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
@@ -432,11 +456,29 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                 </button>
               </div>
 
+              <div className="flex items-center rounded-lg border border-white/10 bg-[#0A0E13] p-0.5">
+                {QUALITY_LABELS.map((q) => (
+                  <button
+                    key={q.value}
+                    type="button"
+                    onClick={() => setMergeQuality(q.value)}
+                    disabled={isMerging}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-mono transition-colors whitespace-nowrap shrink-0 ${
+                      mergeQuality === q.value
+                        ? 'bg-[#1C2531] text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+
               <button
                 type="button"
                 onClick={handleMergeClips}
                 disabled={isMerging}
-                className="inline-flex h-9 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-red-700 px-4 text-xs font-medium text-white border border-red-500/30 transition-colors hover:bg-red-600 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {isMerging ? (
                   <>
@@ -468,7 +510,10 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                   </span>{' '}
                   · {activeMergedResult.clipCount} clips ·{' '}
                   {formatTimecode(activeMergedResult.totalDurationSeconds)} ·{' '}
-                  {formatBytes(activeMergedResult.sizeBytes)}
+                  {activeMergedResult.quality === 'original'
+                    ? 'Calidad Original'
+                    : activeMergedResult.quality}{' '}
+                  · {formatBytes(activeMergedResult.sizeBytes)}
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
@@ -490,7 +535,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                         }
                       });
                     }}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white transition-colors hover:bg-emerald-600 disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
                     {isDownloadingMerged ? (
                       <>
@@ -508,7 +553,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                     type="button"
                     onClick={() => setMergedResult(null)}
                     aria-label="Cerrar vista previa del video unido"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#171C26] text-slate-400 transition-colors hover:text-white"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#151B23] text-slate-400 transition-colors hover:text-white"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -530,7 +575,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
       {exportError && (
         <div
           role="alert"
-          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200"
+          className="rounded-lg border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200"
         >
           {exportError}
         </div>
@@ -547,15 +592,19 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
           );
           const frameUrl = `/api/videos/${videoId}/frame?t=${previewTimestamp.toFixed(1)}&w=480`;
           const format = getClipFormat(clip);
+          const quality = getClipQuality(clip);
           const isDownloading = downloadingId === clip.id;
           const isEditorOpen = Boolean(expandedEditorIds[clip.id]);
-          const isPreRendered = Boolean(clip.ready) && format === (clip.renderedFormat || defaultFormat);
+          const isPreRendered =
+            Boolean(clip.ready) &&
+            format === (clip.renderedFormat || defaultFormat) &&
+            quality === (clip.renderedQuality || defaultQuality);
 
           return (
             <div
               key={clip.id}
-              className={`rounded-xl border transition-colors bg-[#11151D] ${
-                isSelected ? 'border-blue-500/60' : 'border-white/[0.08]'
+              className={`rounded-xl border transition-colors bg-[#0F141B] ${
+                isSelected ? 'border-amber-300/50' : 'border-white/[0.08]'
               }`}
             >
               <div className="flex flex-col gap-5 p-4 sm:flex-row sm:items-start">
@@ -563,7 +612,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => onPlayClip(clip)}
-                  className="group relative aspect-video w-full shrink-0 overflow-hidden rounded-lg bg-[#090B0F] sm:w-52 border border-white/[0.06]"
+                  className="group relative aspect-video w-full shrink-0 overflow-hidden rounded-lg bg-[#080B0E] sm:w-52 border border-white/[0.08]"
                 >
                   {!failedImages[clip.id] ? (
                     <img
@@ -576,12 +625,12 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                       className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
                     />
                   ) : (
-                    <div className="flex h-full w-full items-center justify-center bg-[#141923] text-slate-500">
+                    <div className="flex h-full w-full items-center justify-center bg-[#141A22] text-slate-500">
                       <Film className="h-6 w-6" />
                     </div>
                   )}
                   <div className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 transition-opacity group-hover:opacity-100">
-                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-950">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-white text-slate-950">
                       <Play className="h-4 w-4 fill-current" />
                     </span>
                   </div>
@@ -602,7 +651,11 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                         <span>{clipDuration}s</span>
                         <span aria-hidden="true" className="text-slate-600">·</span>
                         <span className="font-sans text-slate-300">{clip.category}</span>
-                        {clip.ready && clip.fileSizeBytes ? (
+                        <span aria-hidden="true" className="text-slate-600">·</span>
+                        <span className="text-amber-200/90">
+                          {quality === 'original' ? 'Original' : quality}
+                        </span>
+                        {isPreRendered && clip.fileSizeBytes ? (
                           <>
                             <span aria-hidden="true" className="text-slate-600">·</span>
                             <span className="text-emerald-400">
@@ -612,7 +665,9 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                         ) : !clip.id.startsWith('manual-') && isRenderingClips ? (
                           <>
                             <span aria-hidden="true" className="text-slate-600">·</span>
-                            <span className="font-sans text-blue-400">Generando MP4...</span>
+                            <span className="font-sans text-amber-300/80">
+                              Pre-generando MP4...
+                            </span>
                           </>
                         ) : null}
                       </div>
@@ -623,7 +678,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => onPlayClip(clip)}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#171C26] px-3 text-xs font-medium text-white transition-colors hover:bg-[#1E2533] whitespace-nowrap shrink-0"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#151B23] px-3 text-xs font-medium text-white transition-colors hover:bg-[#1C2430] whitespace-nowrap shrink-0"
                       >
                         <Play className="h-3 w-3" />
                         <span>Ver</span>
@@ -633,7 +688,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                         type="button"
                         onClick={() => handleDownloadClip(clip)}
                         disabled={isDownloading}
-                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-red-700 px-4 text-xs font-medium text-white border border-red-500/30 transition-colors hover:bg-red-600 disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
                         {isDownloading ? (
                           <>
@@ -644,7 +699,9 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                           <>
                             <Download className="h-3.5 w-3.5" />
                             <span>
-                              {isPreRendered ? 'Descargar MP4' : `Descargar ${format === 'vertical' ? '9:16' : '16:9'}`}
+                              {isPreRendered
+                                ? `Descargar MP4 (${quality === 'original' ? 'Máx.' : quality})`
+                                : `Descargar ${format === 'vertical' ? '9:16' : '16:9'} (${quality === 'original' ? 'Máx.' : quality})`}
                             </span>
                           </>
                         )}
@@ -692,14 +749,18 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                           [clip.id]: !prev[clip.id],
                         }))
                       }
-                      className="inline-flex items-center gap-1.5 text-slate-400 hover:text-white transition-colors"
+                      className="inline-flex items-center gap-1.5 text-slate-400 hover:text-amber-200 transition-colors"
                     >
                       <SlidersHorizontal className="h-3.5 w-3.5" />
-                      <span>{isEditorOpen ? 'Ocultar ajustes' : 'Ajustar corte o formato'}</span>
+                      <span>
+                        {isEditorOpen
+                          ? 'Ocultar ajustes'
+                          : 'Ajustar corte, formato o calidad'}
+                      </span>
                     </button>
                   </div>
 
-                  {/* Optional Trimmer & Format Override */}
+                  {/* Optional Trimmer, Format & Quality Override */}
                   {isEditorOpen && (
                     <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3.5">
                       <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -709,7 +770,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                             type="button"
                             onClick={() => adjustTime(clip, 'start', -1)}
                             aria-label="Restar 1 segundo al inicio"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0A0E13] text-slate-300 hover:text-white"
                           >
                             <Minus className="h-3 w-3" />
                           </button>
@@ -720,7 +781,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                             type="button"
                             onClick={() => adjustTime(clip, 'start', 1)}
                             aria-label="Sumar 1 segundo al inicio"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0A0E13] text-slate-300 hover:text-white"
                           >
                             <Plus className="h-3 w-3" />
                           </button>
@@ -732,7 +793,7 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                             type="button"
                             onClick={() => adjustTime(clip, 'end', -1)}
                             aria-label="Restar 1 segundo al fin"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0A0E13] text-slate-300 hover:text-white"
                           >
                             <Minus className="h-3 w-3" />
                           </button>
@@ -743,40 +804,70 @@ export const ClipsPanel: React.FC<ClipsPanelProps> = ({
                             type="button"
                             onClick={() => adjustTime(clip, 'end', 1)}
                             aria-label="Sumar 1 segundo al fin"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0D1017] text-slate-300 hover:text-white"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-white/10 bg-[#0A0E13] text-slate-300 hover:text-white"
                           >
                             <Plus className="h-3 w-3" />
                           </button>
                         </div>
                       </div>
 
-                      <div className="flex items-center rounded-md border border-white/10 bg-[#090B0F] p-0.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExportFormats((prev) => ({ ...prev, [clip.id]: 'original' }))
-                          }
-                          className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
-                            format === 'original'
-                              ? 'bg-[#1D2534] text-white'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          16:9 Horizontal
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExportFormats((prev) => ({ ...prev, [clip.id]: 'vertical' }))
-                          }
-                          className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
-                            format === 'vertical'
-                              ? 'bg-[#1D2534] text-white'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          9:16 Vertical
-                        </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center rounded-md border border-white/10 bg-[#0A0E13] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExportFormats((prev) => ({
+                                ...prev,
+                                [clip.id]: 'original',
+                              }))
+                            }
+                            className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
+                              format === 'original'
+                                ? 'bg-[#1C2531] text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            16:9
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExportFormats((prev) => ({
+                                ...prev,
+                                [clip.id]: 'vertical',
+                              }))
+                            }
+                            className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
+                              format === 'vertical'
+                                ? 'bg-[#1C2531] text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            9:16
+                          </button>
+                        </div>
+
+                        <div className="flex items-center rounded-md border border-white/10 bg-[#0A0E13] p-0.5">
+                          {QUALITY_LABELS.map((q) => (
+                            <button
+                              key={q.value}
+                              type="button"
+                              onClick={() =>
+                                setExportQualities((prev) => ({
+                                  ...prev,
+                                  [clip.id]: q.value,
+                                }))
+                              }
+                              className={`rounded px-2.5 py-1 text-xs font-mono transition-colors ${
+                                quality === q.value
+                                  ? 'bg-[#1C2531] text-emerald-300'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {q.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
                   )}

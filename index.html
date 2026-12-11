@@ -4,9 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Metraje — Estudio de Clips y Capturas de Video</title>
-    <meta name="description" content="Analiza videos de hasta 50 minutos para extraer clips MP4 listos para publicar y capturas limpias del video." />
+    <meta name="description" content="Analiza videos de hasta 50 minutos para extraer clips MP4 en calidad original y miniaturas con estilos listos para publicar." />
     <meta property="og:title" content="Metraje — Estudio de Clips y Capturas de Video" />
-    <meta property="og:description" content="Analiza videos de hasta 50 minutos para extraer clips MP4 listos para publicar y capturas limpias del video." />
+    <meta property="og:description" content="Analiza videos de hasta 50 minutos para extraer clips MP4 en calidad original y miniaturas con estilos listos para publicar." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -18,7 +18,7 @@
       onload="this.media='all'"
     />
     <style>
-      html, body { background-color: #090B0F; color: #F1F5F9; margin: 0; }
+      html, body { background-color: #080B0E; color: #F8FAFC; margin: 0; }
     </style>
     <script>
       (function () {
@@ -40,7 +40,7 @@
             p.textContent = text;
             var btn = document.createElement('button');
             btn.textContent = 'Recargar página';
-            btn.style.cssText = 'margin-top:16px;padding:8px 16px;border-radius:8px;border:none;background:#2563EB;color:#fff;font-size:13px;cursor:pointer;';
+            btn.style.cssText = 'margin-top:16px;padding:8px 16px;border-radius:8px;border:none;background:#B91C1C;color:#fff;font-size:13px;cursor:pointer;';
             btn.onclick = function () { window.location.reload(); };
             el.appendChild(p);
             el.appendChild(btn);
@@ -90,13 +90,12 @@
       })();
     </script>
   </head>
-  <body class="bg-[#090B0F] text-slate-100 antialiased selection:bg-blue-500/30 selection:text-white">
+  <body class="bg-[#080B0E] text-slate-100 antialiased selection:bg-red-600/35 selection:text-white">
     <div id="root">
-      <div id="metraje-boot-status" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;background:#090B0F;color:#94A3B8;font-family:system-ui,-apple-system,sans-serif;font-size:14px;">
+      <div id="metraje-boot-status" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;background:#080B0E;color:#94A3B8;font-family:system-ui,-apple-system,sans-serif;font-size:14px;">
         Cargando Metraje...
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

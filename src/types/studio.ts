@@ -1,5 +1,13 @@
 export type AnalysisMode = 'both' | 'clips' | 'thumbnails';
 export type ClipFormat = 'original' | 'vertical';
+export type ExportQuality = 'original' | '1080p' | '720p';
+export type ThumbnailStyle =
+  | 'clean'
+  | 'editorial'
+  | 'cinematic'
+  | 'festive'
+  | 'vibrant'
+  | 'monochrome';
 
 export type JobStage =
   | 'idle'
@@ -31,6 +39,7 @@ export interface AnalyzedClip {
   ready?: boolean;
   fileSizeBytes?: number;
   renderedFormat?: ClipFormat;
+  renderedQuality?: ExportQuality;
 }
 
 export interface AnalyzedThumbnail {
@@ -71,4 +80,7 @@ export interface AnalyzeRequest {
   clipCount: number;
   clipDurationSeconds: number;
   thumbnailCount: number;
+  clipQuality: ExportQuality;
+  thumbnailQuality: ExportQuality;
+  thumbnailStyle: ThumbnailStyle;
 }
